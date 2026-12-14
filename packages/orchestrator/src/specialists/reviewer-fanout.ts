@@ -23,16 +23,24 @@ import { rm } from 'node:fs/promises';
 import { implBranchName, type CodeRepo, type Product } from '@helm/shared';
 import type { AgentResult, IAgentRuntime, SpawnParams } from '../runtime.js';
 import { resolveSpecialistPermissions } from './permissions.js';
-import { resolveSpecialistTimeoutMs } from './timeout.js';
+import { isSessionTimeout, resolveSpecialistTimeoutMs } from './timeout.js';
 import {
   provisionReviewerWorkspace,
   pushReviewerPatches,
   artifactFileFor,
   artifactsDirFor,
+  type OnBeforeOwnPush,
 } from './code-workspace.js';
+import { APPROVAL_MARKER_RULE } from './approval-marker-rule.js';
 import { fetchSpecForPlan, type FetchFn } from './fetch-product-context.js';
 import { postPRComment } from './pr-helpers.js';
-import { defaultRunGh, sanitizeToken, type RunGit, type RunGh } from './git-helpers.js';
+import {
+  defaultRunGh,
+  defaultRunGit,
+  sanitizeToken,
+  type RunGit,
+  type RunGh,
+} from './git-helpers.js';
 import { buildExtraHintsSection } from './extra-hints.js';
 import {
   DEFAULT_REMEDIATE_SEVERITY,
@@ -76,6 +84,10 @@ export type ReviewerResult = {
   /** Full review.md body posted as the comment. Present only when a comment was posted. */
   commentBody?: string;
   error?: string;
+  /** The agent session exceeded its timeout (#175). */
+  timedOut?: boolean;
+  /** The agent finished without writing a review: the comment is a placeholder (#175). */
+  evidenceMissing?: boolean;
 };
 
 export type ReviewerFanoutResult = {
@@ -88,6 +100,8 @@ export type ReviewerFanoutResult = {
   /** Max of all reviewer durations (parallel wall-clock). */
   durationMs: number;
   error?: string;
+  /** Commit every reviewer workspace was cloned at; absent when unconfirmed (#175). */
+  reviewedHead?: string;
 };
 
 export type ReviewCommentTransformInput = {
@@ -122,6 +136,8 @@ export interface FanoutReviewersOptions {
    * (this dispatch cycle > 1, or prior dispatches already reviewed it).
    */
   subsequentReviewPass?: boolean;
+  /** Called before the code-reviewer's mechanical fixes are pushed (#175). */
+  onBeforeOwnPush?: OnBeforeOwnPush;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -369,6 +385,8 @@ export function buildReviewerParams(
     ...(hintsSection ? [hintsSection] : []),
     kindSpecificInstructions,
     outputInstruction,
+    '',
+    APPROVAL_MARKER_RULE,
   ].join('\n');
 
   return {
@@ -414,6 +432,7 @@ export async function handleReviewerResult(
   runGit?: RunGit,
   branchName?: string,
   transformReviewComment?: ReviewCommentTransform,
+  onBeforeOwnPush?: OnBeforeOwnPush,
 ): Promise<ReviewerResult> {
   const baseResult = {
     kind,
@@ -427,15 +446,19 @@ export async function handleReviewerResult(
       status: agentResult.status,
       commentPosted: false,
       error: `Agent finished with status '${agentResult.status}'`,
+      ...(isSessionTimeout(agentResult) ? { timedOut: true } : {}),
     };
   }
 
   // Read the review summary from the sibling artifacts directory (ADR-025) —
   // fall back to a placeholder if the agent didn't write one.
   let reviewContent: string;
+  let evidenceMissing = false;
   try {
     reviewContent = await readFile(artifactFileFor(workspacePath, `${kind}-reviewer`), 'utf-8');
+    evidenceMissing = reviewContent.trim() === '';
   } catch {
+    evidenceMissing = true;
     reviewContent = [
       `# ${kind.charAt(0).toUpperCase() + kind.slice(1)} Review: ${externalId}`,
       '',
@@ -452,7 +475,14 @@ export async function handleReviewerResult(
   if (kind === 'code') {
     try {
       const pushResult = await pushReviewerPatches(
-        { externalId, codeRepo, workspacePath, githubToken, branchName },
+        {
+          externalId,
+          codeRepo,
+          workspacePath,
+          githubToken,
+          branchName,
+          ...(onBeforeOwnPush ? { onBeforeOwnPush } : {}),
+        },
         runGit,
       );
       if (pushResult.pushed && pushResult.commitSha) {
@@ -516,7 +546,30 @@ export async function handleReviewerResult(
     commentPosted: true,
     findings,
     commentBody: reviewContent,
+    ...(evidenceMissing ? { evidenceMissing } : {}),
   };
+}
+
+/**
+ * The commit all reviewer workspaces were cloned at, read before any agent
+ * runs. `undefined` when it cannot be read or the clones disagree.
+ */
+async function resolveClonedHead(
+  workspacePaths: readonly string[],
+  runGit: RunGit,
+): Promise<string | undefined> {
+  try {
+    const heads = await Promise.all(
+      workspacePaths.map(async (cwd) =>
+        (await runGit(['rev-parse', 'HEAD'], { cwd })).stdout.trim(),
+      ),
+    );
+    const [first] = heads;
+    if (!first || !/^[a-f\d]{40}$/.test(first)) return undefined;
+    return heads.every((head) => head === first) ? first : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // ── fanoutReviewers ───────────────────────────────────────────────────────────
@@ -628,6 +681,11 @@ export async function fanoutReviewers(
     };
   }
 
+  const reviewedHead = await resolveClonedHead(
+    [...workspacePaths.values()],
+    runGit ?? defaultRunGit,
+  );
+
   // All workspaces provisioned — spawn all 3 agents in parallel.
   const reviewerResults: ReviewerResult[] = [];
 
@@ -678,6 +736,7 @@ export async function fanoutReviewers(
           runGit,
           branchName,
           scopedTransform,
+          options.onBeforeOwnPush,
         );
         return reviewerResult;
       }),
@@ -725,5 +784,6 @@ export async function fanoutReviewers(
     costUsd: totalCostUsd,
     durationMs: maxDurationMs,
     error: anyFailed && firstError ? firstError : undefined,
+    ...(reviewedHead ? { reviewedHead } : {}),
   };
 }

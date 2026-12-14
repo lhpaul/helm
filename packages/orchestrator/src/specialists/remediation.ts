@@ -21,9 +21,10 @@ import { readFile } from 'node:fs/promises';
 import { implBranchName, type CodeRepo, type Product } from '@helm/shared';
 import type { AgentResult, SpawnParams } from '../runtime.js';
 import { resolveSpecialistPermissions } from './permissions.js';
-import { resolveSpecialistTimeoutMs } from './timeout.js';
+import { isSessionTimeout, resolveSpecialistTimeoutMs } from './timeout.js';
 import type { ReviewerKind } from './reviewer-fanout.js';
-import { pushReviewerPatches, artifactFileFor } from './code-workspace.js';
+import { pushReviewerPatches, artifactFileFor, type OnBeforeOwnPush } from './code-workspace.js';
+import { APPROVAL_MARKER_RULE } from './approval-marker-rule.js';
 import { postPRComment } from './pr-helpers.js';
 import { sanitizeToken } from './git-helpers.js';
 import type { RunGit, RunGh } from './git-helpers.js';
@@ -47,6 +48,8 @@ export const REMEDIATION_TIMEOUT_MS = 15 * 60 * 1_000;
 // ── Result type ───────────────────────────────────────────────────────────────
 
 export type RemediationResult = {
+  /** The agent session exceeded its timeout (#175). */
+  timedOut?: boolean;
   status: 'done' | 'error' | 'cancelled';
   costUsd: number;
   durationMs: number;
@@ -166,6 +169,8 @@ export function buildRemediationParams(
     '- **Deferred:** each finding you did NOT fix, with a one-line reason (already satisfied, design decision, ambiguous, out of scope).',
     '',
     `Write the summary ONLY to that absolute path — it is outside the working directory on purpose. Do NOT create a \`remediation.md\` inside the working directory, and do not commit or push. The orchestrator reads that file, commits and pushes your source changes, and posts the summary as a PR comment.`,
+    '',
+    APPROVAL_MARKER_RULE,
   ].join('\n');
 
   return {
@@ -206,6 +211,7 @@ export async function handleRemediationResult(
   runGit?: RunGit,
   runGh?: RunGh,
   branchName?: string,
+  onBeforeOwnPush?: OnBeforeOwnPush,
 ): Promise<RemediationResult> {
   const baseResult = {
     costUsd: agentResult.totalCostUsd,
@@ -219,6 +225,7 @@ export async function handleRemediationResult(
       commentPosted: false,
       pushed: false,
       error: `Agent finished with status '${agentResult.status}'`,
+      ...(isSessionTimeout(agentResult) ? { timedOut: true } : {}),
     };
   }
 
@@ -248,6 +255,7 @@ export async function handleRemediationResult(
         githubToken,
         branchName,
         commitMessage: `chore(remediation): apply fixes for ${externalId}`,
+        ...(onBeforeOwnPush ? { onBeforeOwnPush } : {}),
       },
       runGit,
     );

@@ -24,7 +24,19 @@ import {
   handleReviewAdjudicatorResult,
 } from '../specialists/review-adjudicator.js';
 import { fetchSpecForPlan, type FetchFn } from '../specialists/fetch-product-context.js';
-import { provisionReviewerWorkspace, artifactsDirFor } from '../specialists/code-workspace.js';
+import {
+  provisionReviewerWorkspace,
+  artifactsDirFor,
+  type OnBeforeOwnPush,
+} from '../specialists/code-workspace.js';
+import { isSessionTimeout } from '../specialists/timeout.js';
+import {
+  approvalOf,
+  externalEscalationApproval,
+  fanoutFailureApproval,
+  type ReviewApproval,
+  type ReviewHeadOutcome,
+} from './approval.js';
 import { defaultRunGh, type RunGit, type RunGh } from '../specialists/git-helpers.js';
 import { runExternalReviewIfConfigured, parsePullRequestRef } from '../external-review/run.js';
 import type { RunExternalReviewDeps } from '../external-review/run.js';
@@ -82,6 +94,8 @@ export type CodeReviewLoopResult = {
   error?: string;
   escalated?: boolean;
   escalationReason?: StopRuleEscalationReason;
+  /** Verdict for the server-owned approval marker (#175). Nothing reads it yet. */
+  approval?: ReviewApproval;
 };
 
 export type DeferredExternalReviewIntent = {
@@ -150,6 +164,14 @@ export type RunCodeReviewLoopParams = {
   reviewLoopLedgerEntry?: ReviewLoopLedgerEntry;
   /** Writes the lane's counters back after each pass and on escalation (ADR-042). */
   persistReviewLoopLedger?: PersistReviewLoopLedgerFn;
+  /**
+   * Called and awaited before each reviewer fan-out with the head it is about to
+   * review (#175). `held` (or a rejection) ends the pass before any reviewer
+   * runs on that head. Not called when the head cannot be resolved.
+   */
+  onReviewHead?: (sha: string) => Promise<ReviewHeadOutcome> | ReviewHeadOutcome;
+  /** Called before Helm pushes its own commit to the reviewed branch (#175). */
+  onBeforeOwnPush?: OnBeforeOwnPush;
 };
 
 function escalationMessage(
@@ -294,6 +316,7 @@ async function postReviewLoopSummaryBestEffort(
     catalog: FalsePositiveEntry[];
     externalProvider?: string;
     acceptedFindings?: readonly StoredAcceptedFinding[];
+    approval: ReviewApproval;
   },
 ): Promise<void> {
   if (input.advisories.length === 0) return;
@@ -308,10 +331,51 @@ async function postReviewLoopSummaryBestEffort(
       catalog: input.catalog,
       stage: input.stage,
       acceptedFindings: input.acceptedFindings,
+      verdict: input.approval.verdict,
+      reviewedSha: input.approval.reviewedSha,
       runGh: params.runGh,
     });
   } catch {
     // Best-effort — clean loop exit is still valid without the summary comment.
+  }
+}
+
+/**
+ * Verdict for a pass whose gates left no blocking finding: clean only when one
+ * head was reviewed by every internal reviewer, any external result is for that
+ * head, and the PR still points at it.
+ */
+async function resolveCleanApproval(
+  params: RunCodeReviewLoopParams,
+  input: { fanout: ReviewerFanoutResult; externalRevision?: string },
+): Promise<ReviewApproval> {
+  const { fanout, externalRevision } = input;
+  if (fanout.status === 'error') return fanoutFailureApproval(fanout);
+  const reviewed = fanout.reviewedHead;
+  if (
+    !reviewed ||
+    fanout.reviewerResults.some((result) => result.evidenceMissing) ||
+    (externalRevision !== undefined && externalRevision !== reviewed)
+  ) {
+    return approvalOf('missing_evidence', reviewed);
+  }
+  const head = await resolveCurrentHeadRevision(params);
+  return approvalOf(head === reviewed ? 'clean' : 'missing_evidence', reviewed);
+}
+
+/** Announces the head a cycle is about to review; fails closed to `held`. */
+async function announceReviewHead(params: RunCodeReviewLoopParams): Promise<ReviewHeadOutcome> {
+  if (!params.onReviewHead) return 'proceed';
+  const head = await resolveCurrentHeadRevision(params);
+  if (!head) return 'proceed';
+  try {
+    return await params.onReviewHead(head);
+  } catch (err) {
+    console.error(
+      '[code-review-loop] Failed to announce the review head:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return 'held';
   }
 }
 
@@ -620,6 +684,8 @@ type ExternalReviewLoopOutcome =
       reason: StopRuleEscalationReason;
       message: string;
       externalReason?: string;
+      /** Provider detail of the skip that exhausted the budget (#175). */
+      skipReason?: string;
       targetRevision?: string;
     };
 
@@ -688,6 +754,7 @@ async function runExternalReviewWithStopRule(
         reason: decision.reason,
         message: decision.message,
         externalReason: decision.externalReason,
+        skipReason: reviewed.status === 'skipped' ? reviewed.providerReason : undefined,
         targetRevision,
       };
     }
@@ -714,6 +781,7 @@ async function escalateFromStopRule(
     loopConfig: ReviewLoopConfig;
     totalCost: number;
     maxDuration: number;
+    reviewedSha: string | undefined;
   },
 ): Promise<CodeReviewLoopResult> {
   const message = escalationMessage(input.reason, input.cycle, input.loopConfig.noProgressCycles, {
@@ -750,6 +818,7 @@ async function escalateFromStopRule(
     escalated: true,
     escalationReason: input.reason,
     error: message,
+    approval: approvalOf('escalated', input.reviewedSha, input.reason),
   };
 }
 
@@ -816,6 +885,18 @@ export async function runCodeReviewLoop(
         acceptedFindings,
       );
       const subsequentReviewPass = cyclesTotal > 0 || cycle > 1;
+      if ((await announceReviewHead(params)) === 'held') {
+        return {
+          status: 'error',
+          prUrl: params.prUrl,
+          costUsd: totalCost,
+          durationMs: maxDuration,
+          cyclesCompleted: cycle,
+          newStage: ranRemediation && params.mode !== 'early-artifact' ? 'code-review' : undefined,
+          error: 'Review pass held: the pending marker was not written for the current head',
+          approval: approvalOf('held'),
+        };
+      }
       const fanoutResult = await fanoutReviewers(
         params.externalId,
         params.product,
@@ -832,6 +913,7 @@ export async function runCodeReviewLoop(
           draftArtifactKind:
             params.mode === 'early-artifact' && params.kind ? params.kind : undefined,
           subsequentReviewPass,
+          ...(params.onBeforeOwnPush ? { onBeforeOwnPush: params.onBeforeOwnPush } : {}),
         },
       );
       lastFanout = fanoutResult;
@@ -846,6 +928,7 @@ export async function runCodeReviewLoop(
           durationMs: maxDuration,
           cyclesCompleted: cycle,
           error: fanoutResult.error,
+          approval: fanoutFailureApproval(fanoutResult),
         };
       }
 
@@ -910,6 +993,7 @@ export async function runCodeReviewLoop(
           loopConfig,
           totalCost,
           maxDuration,
+          reviewedSha: fanoutResult.reviewedHead,
         });
       }
 
@@ -933,7 +1017,7 @@ export async function runCodeReviewLoop(
 
       if (remediationOutcome.status === 'error') {
         const adjudicationEscalation = remediationErrorToLoopResult(
-          fanoutResult.prUrl,
+          fanoutResult,
           remediationOutcome,
           cycle,
           totalCost,
@@ -1002,6 +1086,7 @@ export async function runCodeReviewLoop(
           durationMs: maxDuration,
           cyclesCompleted: cycle,
           error: 'External review deferred but review identity could not be resolved',
+          approval: approvalOf('missing_evidence', fanout.reviewedHead),
         };
       }
       if (!currentRevision) {
@@ -1012,6 +1097,7 @@ export async function runCodeReviewLoop(
           durationMs: maxDuration,
           cyclesCompleted: cycle,
           error: 'External review deferred but target revision was not recorded',
+          approval: approvalOf('missing_evidence', fanout.reviewedHead),
         };
       }
       if (!params.onExternalReviewDeferred) {
@@ -1022,6 +1108,7 @@ export async function runCodeReviewLoop(
           durationMs: maxDuration,
           cyclesCompleted: cycle,
           error: 'External review deferred but persistence hook is not configured',
+          approval: approvalOf('missing_evidence', fanout.reviewedHead),
         };
       }
       // Same outbox slot the provisional park already wrote, so this is an
@@ -1052,6 +1139,7 @@ export async function runCodeReviewLoop(
           error: `External review deferred but intent persistence failed: ${
             err instanceof Error ? err.message : String(err)
           }`,
+          approval: approvalOf('missing_evidence', fanout.reviewedHead),
         };
       }
       return {
@@ -1061,6 +1149,7 @@ export async function runCodeReviewLoop(
         durationMs: maxDuration,
         cyclesCompleted: cycle,
         deferredExternalReview,
+        approval: approvalOf('deferred'),
       };
     }
 
@@ -1084,10 +1173,18 @@ export async function runCodeReviewLoop(
         escalated: true,
         escalationReason: externalOutcome.reason,
         error: externalOutcome.message,
+        approval: externalEscalationApproval(
+          externalOutcome.reason,
+          externalOutcome.skipReason,
+          fanout.reviewedHead,
+        ),
       };
     }
 
     const external = externalOutcome.external;
+    // A result from a provider that ran must be for the head the fan-out saw.
+    const externalRevision =
+      external.status === 'skipped' ? undefined : externalOutcome.targetRevision;
 
     if (external.status === 'needs_fixes') {
       const { blockers, suppressed } = await suppressFalsePositiveExternalFindings(
@@ -1097,6 +1194,7 @@ export async function runCodeReviewLoop(
         acceptedFindings,
       );
       if (blockers.length === 0) {
+        const approval = await resolveCleanApproval(params, { fanout, externalRevision });
         if (suppressed.length > 0 || external.advisories.length > 0) {
           await postReviewLoopSummaryBestEffort(params, {
             cyclesCompleted: cycle,
@@ -1105,6 +1203,7 @@ export async function runCodeReviewLoop(
             catalog: falsePositiveCatalog,
             externalProvider: params.product.review?.external?.provider,
             acceptedFindings,
+            approval,
           });
         }
         if (fanout.status === 'error') {
@@ -1117,6 +1216,7 @@ export async function runCodeReviewLoop(
             newStage:
               ranRemediation && params.mode !== 'early-artifact' ? 'code-review' : undefined,
             error: `Reviewer fan-out reported an error (reviewer coverage may be incomplete): ${fanout.error}`,
+            approval,
           };
         }
         return {
@@ -1126,6 +1226,7 @@ export async function runCodeReviewLoop(
           durationMs: maxDuration,
           cyclesCompleted: cycle,
           newStage: ranRemediation && params.mode !== 'early-artifact' ? 'code-review' : undefined,
+          approval,
         };
       }
 
@@ -1174,6 +1275,7 @@ export async function runCodeReviewLoop(
           loopConfig,
           totalCost,
           maxDuration,
+          reviewedSha: fanout.reviewedHead,
         });
       }
 
@@ -1199,7 +1301,7 @@ export async function runCodeReviewLoop(
 
       if (remediationOutcome.status === 'error') {
         const adjudicationEscalation = remediationErrorToLoopResult(
-          fanout.prUrl,
+          fanout,
           remediationOutcome,
           cycle,
           totalCost,
@@ -1234,9 +1336,11 @@ export async function runCodeReviewLoop(
         cyclesCompleted: cycle,
         newStage: ranRemediation ? 'code-review' : undefined,
         error: `Reviewer fan-out reported an error (reviewer coverage may be incomplete): ${fanout.error}`,
+        approval: fanoutFailureApproval(fanout),
       };
     }
 
+    const approval = await resolveCleanApproval(params, { fanout, externalRevision });
     if (external.status === 'clean' && external.advisories.length > 0) {
       await postReviewLoopSummaryBestEffort(params, {
         cyclesCompleted: cycle,
@@ -1245,6 +1349,7 @@ export async function runCodeReviewLoop(
         catalog: falsePositiveCatalog,
         externalProvider: params.product.review?.external?.provider,
         acceptedFindings,
+        approval,
       });
     }
 
@@ -1255,6 +1360,7 @@ export async function runCodeReviewLoop(
       durationMs: maxDuration,
       cyclesCompleted: cycle,
       newStage: ranRemediation && params.mode !== 'early-artifact' ? 'code-review' : undefined,
+      approval,
     };
   }
 }
@@ -1288,6 +1394,7 @@ type RemediationPassOutcome =
       maxDuration: number;
       newStage?: 'code-review' | 'remediation';
       error: string;
+      timedOut?: boolean;
     };
 
 type AdjudicationPassOutcome =
@@ -1309,6 +1416,7 @@ type AdjudicationPassOutcome =
       totalCost: number;
       maxDuration: number;
       error: string;
+      timedOut?: boolean;
     };
 
 function buildFindingsByKind(
@@ -1449,6 +1557,7 @@ async function runAdjudicationPass(input: {
         totalCost,
         maxDuration,
         error: adjudicationResult.error ?? 'Review adjudication failed',
+        ...(isSessionTimeout(agentResult) ? { timedOut: true } : {}),
       };
     }
 
@@ -1491,7 +1600,7 @@ async function runAdjudicationPass(input: {
 }
 
 function remediationErrorToLoopResult(
-  fanoutPrUrl: string,
+  fanout: ReviewerFanoutResult,
   remediationOutcome: Extract<RemediationPassOutcome, { status: 'error' }>,
   cycle: number,
   totalCost: number,
@@ -1501,7 +1610,7 @@ function remediationErrorToLoopResult(
     const message = remediationOutcome.error.replace(/^adjudication_conflict:\s*/, '');
     return {
       status: 'error',
-      prUrl: fanoutPrUrl,
+      prUrl: fanout.prUrl,
       costUsd: totalCost,
       durationMs: maxDuration,
       cyclesCompleted: cycle,
@@ -1509,17 +1618,27 @@ function remediationErrorToLoopResult(
       escalationReason: 'adjudication_conflict',
       newStage: remediationOutcome.newStage,
       error: message,
+      approval: approvalOf('escalated', fanout.reviewedHead, 'adjudication_conflict'),
     };
+  }
+
+  // Blocking findings stay unremediated, unless the pass also lost a reviewer.
+  let approval = approvalOf('needs_fixes', fanout.reviewedHead);
+  if (remediationOutcome.timedOut) {
+    approval = approvalOf('reviewer_timeout', fanout.reviewedHead);
+  } else if (fanout.status === 'error') {
+    approval = fanoutFailureApproval(fanout);
   }
 
   return {
     status: 'error',
-    prUrl: fanoutPrUrl,
+    prUrl: fanout.prUrl,
     costUsd: totalCost,
     durationMs: maxDuration,
     cyclesCompleted: cycle,
     newStage: remediationOutcome.newStage,
     error: remediationOutcome.error,
+    approval,
   };
 }
 
@@ -1628,6 +1747,7 @@ async function runRemediationPass(input: {
   stickyFindings?: readonly StickyFindingRecord[];
   stageTransitions?: 'code-review' | 'none';
   subsequentReviewPass?: boolean;
+  onBeforeOwnPush?: OnBeforeOwnPush;
 }): Promise<RemediationPassOutcome> {
   let totalCost = input.totalCost;
   let maxDuration = input.maxDuration;
@@ -1674,6 +1794,7 @@ async function runRemediationPass(input: {
       maxDuration: adjudication.maxDuration,
       newStage: 'code-review',
       error: adjudication.error,
+      ...(adjudication.timedOut ? { timedOut: true } : {}),
     };
   }
 
@@ -1756,6 +1877,7 @@ async function runRemediationPass(input: {
         input.runGit,
         input.runGh,
         input.branchName,
+        ...(input.onBeforeOwnPush ? ([input.onBeforeOwnPush] as const) : ([] as const)),
       );
 
       totalCost += remediationResult.costUsd;
@@ -1782,6 +1904,7 @@ async function runRemediationPass(input: {
           totalCost,
           maxDuration,
           error: remediationResult?.error ?? 'Remediation failed',
+          ...(remediationResult?.timedOut ? { timedOut: true } : {}),
         };
       }
       const newStage = await recoverToCodeReviewAfterRemediationFailure(
@@ -1798,6 +1921,7 @@ async function runRemediationPass(input: {
           newStage === 'remediation'
             ? `${baseError} (remediation-recovery also failed)`
             : baseError,
+        ...(remediationResult?.timedOut ? { timedOut: true } : {}),
       };
     }
 

@@ -20,6 +20,7 @@ import type { ProductContext } from './fetch-product-context.js';
 import type { ItemTransitionFn } from './spec-writer.js';
 import type { RunGit, RunGh } from './git-helpers.js';
 import { buildExtraHintsSection } from './extra-hints.js';
+import { APPROVAL_MARKER_RULE } from './approval-marker-rule.js';
 
 export type { ItemTransitionFn };
 
@@ -124,6 +125,8 @@ function buildImplementerPrompt(
     '   - Whether the failure is pre-existing or introduced by your changes',
     '   - What you attempted to fix it',
     '   Do NOT claim success if tests are still failing because of your changes.',
+    '',
+    APPROVAL_MARKER_RULE,
     '',
   ];
 

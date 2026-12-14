@@ -1198,3 +1198,77 @@ describe('handleReviewerResult findings population', () => {
     expect(result.commentBody).toBeUndefined();
   });
 });
+
+describe('fanoutReviewers — approval evidence (#175)', () => {
+  const HEAD = 'c'.repeat(40);
+
+  const gitAt = (heads: () => string): RunGit =>
+    vi.fn().mockImplementation(async (args: string[]) => {
+      if (args[0] === 'clone')
+        await mkdir(join(args[args.length - 1]!, '.git'), { recursive: true });
+      if (args[0] === 'rev-parse') return { stdout: `${heads()}\n` };
+      return { stdout: '' };
+    });
+
+  const fanout = (runtime: IAgentRuntime, runGit: RunGit) =>
+    fanoutReviewers(
+      'HLM-42',
+      makeProduct(),
+      PR_URL,
+      'test-token',
+      runtime,
+      runGit,
+      makeMockRunGh(),
+      { fetchFn: makeMockFetchFn(null) },
+    );
+
+  it('reports the commit every reviewer workspace was cloned at', async () => {
+    const result = await fanout(
+      makeMockRuntime(),
+      gitAt(() => HEAD),
+    );
+
+    expect(result.reviewedHead).toBe(HEAD);
+  });
+
+  it('reports no reviewed head when the clones disagree', async () => {
+    let n = 0;
+    const result = await fanout(
+      makeMockRuntime(),
+      gitAt(() => String(n++).repeat(40)),
+    );
+
+    expect(result.reviewedHead).toBeUndefined();
+  });
+
+  const settled = (
+    agentResult: Omit<AgentResult, 'totalCostUsd' | 'durationMs'>,
+  ): IAgentRuntime => ({
+    spawn: vi.fn().mockImplementation(async (params: SpawnParams) => ({
+      id: params.specialistId,
+      status: agentResult.status,
+      onMessage: vi.fn(),
+      send: vi.fn(),
+      cancel: vi.fn(),
+      wait: vi.fn().mockResolvedValue({ ...agentResult, totalCostUsd: 0, durationMs: 1 }),
+    })),
+  });
+
+  it('flags a reviewer that finished without writing a review', async () => {
+    const result = await fanout(
+      settled({ status: 'done', finalOutput: '' }),
+      gitAt(() => HEAD),
+    );
+
+    expect(result.reviewerResults.every((r) => r.evidenceMissing)).toBe(true);
+  });
+
+  it('flags a reviewer session that timed out', async () => {
+    const result = await fanout(
+      settled({ status: 'error', finalOutput: '[timeout] No result received within 1ms' }),
+      gitAt(() => HEAD),
+    );
+
+    expect(result.reviewerResults.every((r) => r.timedOut)).toBe(true);
+  });
+});

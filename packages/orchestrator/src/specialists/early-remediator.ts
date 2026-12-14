@@ -39,6 +39,8 @@ import type { ProductContext } from './fetch-product-context.js';
 import { parseGitHubRepoUrl } from './fetch-product-context.js';
 import { buildAuthenticatedUrl, sanitizeToken, defaultRunGit, type RunGit } from './git-helpers.js';
 import { buildExtraHintsSection } from './extra-hints.js';
+import { APPROVAL_MARKER_RULE } from './approval-marker-rule.js';
+import { announceOwnPush, readHeadForOwnPush, type OnBeforeOwnPush } from './code-workspace.js';
 
 // ── Kinds ──────────────────────────────────────────────────────────────────────
 
@@ -169,6 +171,8 @@ ${hintsSection}**Your task — apply the feedback above:**
 
 Write the updated ${cfg.noun} directly to \`${artifactRelPath}\`. Do not ask for confirmation before writing.
 
+${APPROVAL_MARKER_RULE}
+
 Product: ${product.product.slug}`;
 }
 
@@ -295,6 +299,7 @@ async function pushArtifactEdits(
   provision: ProvisionResult,
   githubToken: string,
   runGit: RunGit,
+  onBeforeOwnPush?: OnBeforeOwnPush,
 ): Promise<PushResult> {
   const cfg = KIND_CONFIG[kind];
   const { workspacePath, owner, repo, branchName } = provision;
@@ -330,6 +335,9 @@ async function pushArtifactEdits(
   }
 
   // ── Stage + commit (artifact file only) ────────────────────────────────────
+  const tipBeforeCommit = onBeforeOwnPush
+    ? await readHeadForOwnPush(runGit, workspacePath, githubToken)
+    : undefined;
   try {
     await runGit(['add', '--', artifactRelPath], { cwd: workspacePath });
     await runGit(['commit', '-m', `docs(${cfg.noun}): remediate ${externalId} from feedback`], {
@@ -358,6 +366,7 @@ async function pushArtifactEdits(
   // ── Push (fast-forward, NO --force) ────────────────────────────────────────
   // origin was scrubbed of the token, so push directly to the authenticated URL.
   const pushUrl = buildAuthenticatedUrl(owner, repo, githubToken);
+  await announceOwnPush(onBeforeOwnPush, commitSha, tipBeforeCommit);
   try {
     await runGit(['push', pushUrl, `${branchName}:${branchName}`], { cwd: workspacePath });
   } catch (err) {
@@ -385,6 +394,8 @@ export type RunEarlyRemediationParams = {
   /** Optional fetched product context (README + agent instructions). */
   context?: ProductContext;
   runGit?: RunGit;
+  /** Called before the artifact commit is pushed (#175). */
+  onBeforeOwnPush?: OnBeforeOwnPush;
 };
 
 /**
@@ -461,7 +472,14 @@ export async function runEarlyRemediation(
     // ── Push the edits to the existing branch ──────────────────────────────────
     let push: PushResult;
     try {
-      push = await pushArtifactEdits(kind, externalId, provision, githubToken, runGit);
+      push = await pushArtifactEdits(
+        kind,
+        externalId,
+        provision,
+        githubToken,
+        runGit,
+        params.onBeforeOwnPush,
+      );
     } catch (err) {
       return {
         status: 'error',

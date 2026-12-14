@@ -17,7 +17,9 @@ import {
   runCodeReviewLoop,
   runEarlyArtifactReviewLoop,
   type DeferredExternalReviewIntent,
+  type RunCodeReviewLoopParams,
 } from './review-loop/code-review-loop.js';
+import type { ReviewApproval } from './review-loop/approval.js';
 import { resolveReviewLoopConfig } from './review-loop/config.js';
 import type { RunExternalReviewDeps } from './external-review/run.js';
 import type { StopRuleEscalationReason } from './review-loop/stop-rule.js';
@@ -110,6 +112,8 @@ export type DispatchResult = {
   escalationReason?: StopRuleEscalationReason;
   cyclesCompleted?: number;
   deferredExternalReview?: DeferredExternalReviewIntent;
+  /** Review verdict for the server-owned approval marker (#175). */
+  approval?: ReviewApproval;
 };
 
 export type DispatchOptions = {
@@ -180,6 +184,10 @@ export type DispatchOptions = {
   onExternalReviewSettled?: (intent: DeferredExternalReviewIntent) => Promise<void> | void;
   onExternalReviewDeferred?: (intent: DeferredExternalReviewIntent) => Promise<void> | void;
   externalReviewDeps?: RunExternalReviewDeps;
+  /** Announces the head each review cycle is about to look at (#175). */
+  onReviewHead?: RunCodeReviewLoopParams['onReviewHead'];
+  /** Announces a commit Helm is about to push to a reviewed branch (#175). */
+  onBeforeOwnPush?: RunCodeReviewLoopParams['onBeforeOwnPush'];
   /**
    * Durable per-item review-loop counters, keyed by lane (ADR-042). The
    * dispatcher hands the review loop only the lane it is about to run.
@@ -695,6 +703,8 @@ export async function dispatchStageHandler(
       onExternalReviewPending: options.onExternalReviewPending,
       onExternalReviewSettled: options.onExternalReviewSettled,
       onExternalReviewDeferred: options.onExternalReviewDeferred,
+      onReviewHead: options.onReviewHead,
+      onBeforeOwnPush: options.onBeforeOwnPush,
       externalReviewDeps: options.externalReviewDeps,
       reviewLoopLedgerEntry: options.reviewLoopLedger?.['code-review'],
       persistReviewLoopLedger: options.persistReviewLoopLedger,
@@ -712,6 +722,7 @@ export async function dispatchStageHandler(
       escalationReason: loopResult.escalationReason,
       cyclesCompleted: loopResult.cyclesCompleted,
       deferredExternalReview: loopResult.deferredExternalReview,
+      approval: loopResult.approval,
     };
   }
 
@@ -784,6 +795,8 @@ export async function dispatchStageHandler(
       onExternalReviewPending: options.onExternalReviewPending,
       onExternalReviewSettled: options.onExternalReviewSettled,
       onExternalReviewDeferred: options.onExternalReviewDeferred,
+      onReviewHead: options.onReviewHead,
+      onBeforeOwnPush: options.onBeforeOwnPush,
       externalReviewDeps: options.externalReviewDeps,
       reviewLoopLedgerEntry: options.reviewLoopLedger?.[`${kind}-draft`],
       persistReviewLoopLedger: options.persistReviewLoopLedger,
@@ -801,6 +814,7 @@ export async function dispatchStageHandler(
       escalationReason: loopResult.escalationReason,
       cyclesCompleted: loopResult.cyclesCompleted,
       deferredExternalReview: loopResult.deferredExternalReview,
+      approval: loopResult.approval,
     };
   }
 
@@ -904,6 +918,7 @@ export async function dispatchStageHandler(
       runtime,
       context,
       runGit: options?.runGit,
+      onBeforeOwnPush: options.onBeforeOwnPush,
     });
 
     return {

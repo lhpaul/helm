@@ -79,7 +79,16 @@ export type OpenCodePRResult = {
   prUrl: string;
 };
 
+/**
+ * Called after Helm commits and before it pushes, with the new commit and the
+ * branch tip it is pushed onto, so the server can tell its own push from a
+ * foreign one (#175). A rejection is logged and the push still happens: the
+ * push is then treated as foreign, which never grants approval.
+ */
+export type OnBeforeOwnPush = (sha: string, before: string) => Promise<void> | void;
+
 export type PushReviewerPatchesOpts = {
+  onBeforeOwnPush?: OnBeforeOwnPush;
   externalId: string;
   codeRepo: CodeRepo;
   workspacePath: string;
@@ -556,6 +565,42 @@ export async function openCodePR(
   return { prUrl };
 }
 
+// ── Own-push announcement (#175) ──────────────────────────────────────────────
+
+/** The workspace tip before Helm commits. Best effort: it never blocks a push. */
+export async function readHeadForOwnPush(
+  runGit: RunGit,
+  workspacePath: string,
+  githubToken: string,
+): Promise<string | undefined> {
+  try {
+    const { stdout } = await runGit(['rev-parse', 'HEAD'], { cwd: workspacePath });
+    return stdout.trim() || undefined;
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    console.error(
+      `[code-workspace] Could not read the tip before committing: ${sanitizeToken(raw, githubToken)}`,
+    );
+    return undefined;
+  }
+}
+
+export async function announceOwnPush(
+  onBeforeOwnPush: OnBeforeOwnPush | undefined,
+  sha: string,
+  before: string | undefined,
+): Promise<void> {
+  if (!onBeforeOwnPush || !before) return;
+  try {
+    await onBeforeOwnPush(sha, before);
+  } catch (err) {
+    console.error(
+      '[code-workspace] Own push was not recorded:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
 // ── pushReviewerPatches ───────────────────────────────────────────────────────
 
 /**
@@ -637,6 +682,9 @@ export async function pushReviewerPatches(
   }
 
   // ── Step 3: Commit ────────────────────────────────────────────────────────
+  const tipBeforeCommit = opts.onBeforeOwnPush
+    ? await readHeadForOwnPush(runGit, workspacePath, githubToken)
+    : undefined;
   try {
     await runGit(['commit', '-m', commitMessage], {
       cwd: workspacePath,
@@ -671,6 +719,7 @@ export async function pushReviewerPatches(
   // ── Step 6: Push (fast-forward, NO --force) ───────────────────────────────
   const branchName = opts.branchName ?? implBranchName(externalId);
   const pushUrl = buildAuthenticatedUrl(owner, repo, githubToken);
+  await announceOwnPush(opts.onBeforeOwnPush, commitSha, tipBeforeCommit);
   try {
     await runGit(['push', pushUrl, `${branchName}:${branchName}`], { cwd: workspacePath });
   } catch (err) {

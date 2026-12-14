@@ -5,6 +5,7 @@ import type { RunGh } from '../specialists/git-helpers.js';
 import type { AdvisoryWithDisposition } from './advisory-disposition.js';
 import { resolveAdvisoryDispositions } from './advisory-disposition.js';
 import type { FalsePositiveEntry } from './false-positives.js';
+import type { ReviewApprovalVerdict } from './approval.js';
 
 export const REVIEW_LOOP_SUMMARY_MARKER = '<!-- helm:review-loop-summary -->';
 
@@ -12,13 +13,19 @@ export function formatReviewLoopSummaryComment(input: {
   cyclesCompleted: number;
   externalProvider?: string;
   advisories: AdvisoryWithDisposition[];
+  verdict: ReviewApprovalVerdict;
+  reviewedSha?: string;
 }): string {
   const provider = input.externalProvider ?? 'none';
+  const at = input.reviewedSha ? `at \`${input.reviewedSha.slice(0, 7)}\`` : '(head not confirmed)';
+  const verdict = input.verdict === 'clean' ? 'clean' : `not clean — ${input.verdict}`;
   const lines = [
     REVIEW_LOOP_SUMMARY_MARKER,
     '## Review Loop Summary',
     '',
-    `**Result:** clean (0 blockers, ${input.advisories.length} advisory/advisories)`,
+    `**Review verdict ${at}:** ${verdict} (0 blockers, ${input.advisories.length} advisory/advisories)`,
+    "_Merge readiness is Helm's approval record, which `helm/review` mirrors. This comment does not grant approval._",
+    '',
     `**Cycles completed:** ${input.cyclesCompleted}`,
     `**External review:** ${provider}`,
     '',
@@ -65,6 +72,8 @@ export async function upsertReviewLoopSummaryComment(input: {
   catalog: FalsePositiveEntry[];
   stage: WorkflowStage;
   acceptedFindings?: readonly { fingerprint: string; rationale?: string }[];
+  verdict: ReviewApprovalVerdict;
+  reviewedSha?: string;
   runGh?: RunGh;
 }): Promise<void> {
   if (input.advisories.length === 0) return;
@@ -79,6 +88,8 @@ export async function upsertReviewLoopSummaryComment(input: {
     cyclesCompleted: input.cyclesCompleted,
     externalProvider: input.externalProvider,
     advisories: rows,
+    verdict: input.verdict,
+    reviewedSha: input.reviewedSha,
   });
 
   await upsertPRCommentByMarker(

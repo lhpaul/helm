@@ -597,6 +597,64 @@ describe('review dispatch and the approval record', () => {
     expect(await jobs()).toEqual([]);
   });
 
+  it.each(['its own job', 'the job continuing it'])(
+    'closes a pass a restart caught before it started, with %s',
+    async (which) => {
+      const dedupeKey = `${A}#0#sync`;
+      const create = () =>
+        jobStore.createJob({
+          productSlug: 'p',
+          externalId: 'LEA-1',
+          specialistId: 'reviewer-fanout',
+          dedupeKey,
+        });
+      const first = await create();
+      if (which !== 'its own job') await jobStore.updateJob(first.jobId, { status: 'deferred' });
+      await approvals.queuePass(pr, {
+        productSlug: 'p',
+        externalId: 'LEA-1',
+        artifact: 'impl',
+        specialistId: 'reviewer-fanout',
+        head: A,
+        dedupeKey,
+        jobId: first.jobId,
+      });
+      if (which !== 'its own job') {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await create();
+      }
+      await jobStore.reconcileOrphanedJobs();
+
+      await closeInterruptedReviewPasses();
+
+      expect(await record()).toMatchObject({ state: 'failure', reason: 'pass_interrupted' });
+    },
+  );
+
+  it('keeps a pass parked after an earlier interrupted job of the same request', async () => {
+    const dedupeKey = `${A}#0#sync`;
+    await jobStore.createJob({
+      productSlug: 'p',
+      externalId: 'LEA-1',
+      specialistId: 'reviewer-fanout',
+      dedupeKey,
+    });
+    await jobStore.reconcileOrphanedJobs();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await approvals.queuePass(pr, {
+      productSlug: 'p',
+      externalId: 'LEA-1',
+      artifact: 'impl',
+      specialistId: 'reviewer-fanout',
+      head: A,
+      dedupeKey,
+    });
+
+    await closeInterruptedReviewPasses();
+
+    expect(await record()).toMatchObject({ state: 'pending' });
+  });
+
   it('is installed by the server startup, which recovers and then sweeps', async () => {
     installReviewApprovalService(null);
     const started = startReviewApprovals({

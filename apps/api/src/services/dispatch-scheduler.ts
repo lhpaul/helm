@@ -1260,9 +1260,17 @@ export async function closeInterruptedReviewPasses(): Promise<void> {
   const jobStore = await getJobStore();
   for (const record of await approvals.list()) {
     const pass = record.pass;
-    if (!pass || pass.closed || !pass.startedAt || !pass.jobId) continue;
-    const job = await jobStore.getJob(pass.jobId);
-    if (job?.error?.startsWith('orphaned:')) {
+    if (!pass || pass.closed) continue;
+    // A restart can hit before `startPass`: the pass then has no `startedAt`,
+    // and a continued one still names its previous job.
+    const jobs = await jobStore.listJobsForItem(record.productSlug, record.externalId);
+    const interrupted = jobs.some(
+      (job) =>
+        job.error?.startsWith('orphaned:') &&
+        (job.jobId === pass.jobId ||
+          (job.dedupeKey === pass.dedupeKey && job.startedAt >= pass.queuedAt)),
+    );
+    if (interrupted) {
       await approvals.closePass(record, pass.generation, 'pass_interrupted');
     }
   }

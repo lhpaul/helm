@@ -567,15 +567,22 @@ export class ReviewApprovalService {
           return { record, value: 'own' };
         }
         record.headSha = after;
-        // The pass ended before the API showed this push: its approval is for
-        // the head it left behind.
-        const unreviewed = record.state === 'success' && record.reviewedSha !== after;
+        // The pass may have ended before the API showed this push: its verdict
+        // was then written for the head it left behind.
+        const noEvidence =
+          record.state === 'failure' &&
+          record.reason === 'missing_evidence' &&
+          record.autoRequeues < MAX_AUTO_REQUEUES;
+        const unreviewed =
+          record.reviewedSha !== after && (record.state === 'success' || noEvidence);
         if (unreviewed) {
+          if (noEvidence) record.autoRequeues += 1;
           record.state = 'pending';
           record.reason = 'missing_evidence';
           record.reviewedSha = null;
         }
         if (record.state === 'pending') record.statusTarget = pendingTarget(after);
+        else if (record.statusTarget) record.statusTarget = { ...record.statusTarget, sha: after };
         return { record: this.touched(record), value: unreviewed ? 'unreviewed' : 'own' };
       }
 

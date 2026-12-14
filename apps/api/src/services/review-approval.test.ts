@@ -440,6 +440,33 @@ describe('own push seen late', () => {
     expect(github.labels.has(LABEL)).toBe(false);
   });
 
+  /** `completePass` still reads the pre-push head; the webhook comes after. */
+  async function failBeforeTheApiShowsThePush(approval: ReviewApproval): Promise<void> {
+    const generation = await start();
+    await service.onBeforeOwnPush(pr, generation, B, A);
+    await service.completePass(pr, generation, approval);
+    await service.whenIdle();
+    github.heads.set(7, B);
+  }
+
+  it('moves a failure to the head the push left', async () => {
+    await failBeforeTheApiShowsThePush({ verdict: 'needs_fixes', reviewedSha: A });
+
+    await expect(sync(A, B)).resolves.toBe('own');
+
+    expect(await state()).toMatchObject({ state: 'failure', reason: 'needs_fixes', headSha: B });
+    expect(github.statuses.get(B)?.state).toBe('failure');
+  });
+
+  it('queues the new head when the failure was missing evidence', async () => {
+    await failBeforeTheApiShowsThePush({ verdict: 'missing_evidence', reviewedSha: A });
+
+    await expect(sync(A, B)).resolves.toBe('unreviewed');
+
+    expect(await state()).toMatchObject({ state: 'pending', headSha: B, autoRequeues: 1 });
+    expect(github.statuses.get(B)?.state).toBe('pending');
+  });
+
   it('asks again on redelivery until a pass is queued for that head', async () => {
     const generation = await start();
     await service.onBeforeOwnPush(pr, generation, B, A);

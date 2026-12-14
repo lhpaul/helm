@@ -396,6 +396,34 @@ describe('own pushes', () => {
   });
 });
 
+describe('push ownership', () => {
+  it('records the owner and its chained push', async () => {
+    const generation = await start();
+
+    await expect(service.onBeforeOwnPush(pr, generation, B, A)).resolves.toBe(true);
+    await expect(service.onBeforeOwnPush(pr, generation, C, B)).resolves.toBe(true);
+  });
+
+  it.each(['superseded', 'closed', 'unbound', 'not extending the head'])(
+    'refuses a push from a pass that is %s',
+    async (how) => {
+      const generation = await start();
+      if (how === 'superseded') await queue();
+      if (how === 'closed') await service.closePass(pr, generation, 'pass_timeout');
+      if (how === 'unbound') {
+        github.heads.set(7, B);
+        await sync(A, B);
+      }
+      const before = how === 'unbound' ? B : how === 'not extending the head' ? C : A;
+
+      await expect(service.onBeforeOwnPush(pr, generation, 'd'.repeat(40), before)).resolves.toBe(
+        false,
+      );
+      expect((await state()).pass?.ownPushes).toEqual([]);
+    },
+  );
+});
+
 describe('own push seen late', () => {
   it('drops the approval when completePass still read the head before the push', async () => {
     const generation = await start();

@@ -385,6 +385,33 @@ describe('review dispatch and the approval record', () => {
     expect(await record()).toMatchObject({ state: 'failure', reason: 'pass_error' });
   });
 
+  it('refuses the push of a pass that no longer owns the record', async () => {
+    const first = blocked(async ({ onBeforeOwnPush }) => {
+      await expect(onBeforeOwnPush!(B, A)).rejects.toThrow('no longer owns the record');
+      return { status: 'error' };
+    });
+    loop(first.step, clean);
+    await schedule();
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    // A newer request takes the record while the first pass is still running.
+    await persistReviewDispatchIntent({
+      productSlug: 'p',
+      externalId: 'LEA-1',
+      specialistId: 'reviewer-fanout',
+      prNumber: 7,
+      targetRevision: A,
+      triggeredBy: 'webhook:pr-decision-comment',
+      requestId: 'decision:d2',
+    });
+
+    first.release();
+    await vi.waitFor(async () => expect((await record()).state).toBe('success'));
+    await idle();
+
+    expect(await record()).toMatchObject({ generation: 2, reviewedSha: A });
+    expect((await jobs()).map((job) => job.status).sort()).toEqual(['done', 'error']);
+  });
+
   it('keeps the request id of a parked decision for its replay', async () => {
     const first = blocked(clean);
     loop(first.step, clean);

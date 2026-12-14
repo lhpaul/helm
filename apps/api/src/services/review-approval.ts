@@ -363,26 +363,36 @@ export class ReviewApprovalService {
     return written ? 'proceed' : 'held';
   }
 
-  /** Recorded before `git push`, so the webhook for it always finds it. */
-  async onBeforeOwnPush(pr: PrKey, generation: number, sha: string, before: string): Promise<void> {
-    await this.store.update(pr, (record) => {
+  /**
+   * Records a push the pass is about to make. `false` when the pass no longer
+   * owns the record (superseded, closed or unbound) or the push does not extend
+   * the head it knows: the caller must not push then.
+   */
+  async onBeforeOwnPush(
+    pr: PrKey,
+    generation: number,
+    sha: string,
+    before: string,
+  ): Promise<boolean> {
+    const recorded = await this.store.update(pr, (record) => {
       if (
         !record ||
         record.generation !== generation ||
         !isPassBound(record) ||
         record.pass!.closed
       ) {
-        return { record: null, value: undefined };
+        return { record: null, value: false };
       }
       const pushes = record.pass!.ownPushes;
       // The push must extend the head Helm knows, or its own previous push.
       if (before !== record.headSha && before !== pushes.at(-1)?.sha) {
-        return { record: null, value: undefined };
+        return { record: null, value: false };
       }
       pushes.push({ before, sha, consumed: false });
-      return { record: this.touched(record), value: undefined };
+      return { record: this.touched(record), value: true };
     });
     this.scheduleReconcile(pr);
+    return recorded;
   }
 
   async completePass(

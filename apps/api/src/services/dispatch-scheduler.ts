@@ -1481,16 +1481,21 @@ export async function runDispatchJob(
                 (await isAbandoned())
                   ? ('held' as const)
                   : approvals.onReviewHead(pass.pr, pass.generation, sha),
+              // Only the pass that owns the record may push (#175, owner decision).
               onBeforeOwnPush: async (sha: string, before: string) => {
                 if (await isAbandoned()) {
                   throw new OwnPushRefusedError('abandoned job: push refused');
                 }
+                let recorded: boolean;
                 try {
-                  await approvals.onBeforeOwnPush(pass.pr, pass.generation, sha, before);
+                  recorded = await approvals.onBeforeOwnPush(pass.pr, pass.generation, sha, before);
                 } catch (err) {
                   // Unrecorded, its webhook would read as someone else's push.
                   logErrorMetadata('dispatch record own push', err);
                   throw new OwnPushRefusedError('own push could not be recorded');
+                }
+                if (!recorded) {
+                  throw new OwnPushRefusedError('pass no longer owns the record: push refused');
                 }
               },
             }

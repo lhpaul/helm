@@ -275,3 +275,29 @@ describe('runSpecRemediation', () => {
     expect(result.error).toContain('***');
   });
 });
+
+describe('runSpecRemediation — own-push announcement (#175)', () => {
+  it('calls onBeforeOwnPush after the commit and before git push', async () => {
+    const calls: string[][] = [];
+    const runtime = new MockAgentRuntime({ messages: [] });
+    const onBeforeOwnPush = vi.fn(async (sha: string, before: string) => {
+      calls.push(['hook', sha, before]);
+    });
+
+    await runSpecRemediation({
+      externalId: 'HLM-42',
+      product: makeProduct(),
+      prUrl: PR_URL,
+      feedback: FEEDBACK,
+      githubToken: 'test-token',
+      runtime,
+      runGit: makeRunGit({ dirty: true, calls }),
+      onBeforeOwnPush,
+    });
+
+    const names = calls.map((call) => call[0]);
+    expect(onBeforeOwnPush).toHaveBeenCalledWith('specsha123', 'specsha123');
+    expect(names.indexOf('hook')).toBeGreaterThan(names.indexOf('commit'));
+    expect(names.indexOf('hook')).toBeLessThan(names.indexOf('push'));
+  });
+});

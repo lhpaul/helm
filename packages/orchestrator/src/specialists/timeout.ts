@@ -1,4 +1,5 @@
 import type { Product } from '@helm/shared';
+import type { AgentResult } from '../runtime.js';
 
 /**
  * Resolves the spawn timeout (ms) for a specialist (#118).
@@ -14,4 +15,9 @@ export function resolveSpecialistTimeoutMs(
 ): number | undefined {
   const sec = product.specialists[specialistId]?.timeout_sec;
   return sec !== undefined ? sec * 1_000 : fallbackMs;
+}
+
+/** True when the runtime ended the session because it exceeded its timeout. */
+export function isSessionTimeout(result: AgentResult): boolean {
+  return result.status === 'error' && result.finalOutput.startsWith('[timeout]');
 }

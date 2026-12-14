@@ -25,6 +25,12 @@ export { UsageRecordingRuntime } from './runtimes/usage-recording.js';
 export type { UsageRecord, UsageRecordingContext } from './runtimes/usage-recording.js';
 export type { DispatchInput, DispatchResult, DispatchOptions } from './dispatcher.js';
 export type { DeferredExternalReviewIntent } from './review-loop/code-review-loop.js';
+export type {
+  ReviewApproval,
+  ReviewApprovalVerdict,
+  ReviewHeadOutcome,
+} from './review-loop/approval.js';
+export type { OnBeforeOwnPush } from './specialists/code-workspace.js';
 export type { RunExternalReviewDeps } from './external-review/run.js';
 export {
   decisionMatchesLatestAdjudication,

@@ -3559,3 +3559,371 @@ describe('formatExternalBlockersForRemediation', () => {
     expect(body).toContain('Fix: Add optional chaining');
   });
 });
+
+describe('approval verdict and own-head callbacks (#175)', () => {
+  const HEAD_A = 'a'.repeat(40);
+  const HEAD_B = 'b'.repeat(40);
+  const transition = vi.fn().mockResolvedValue({ currentStage: 'code-review' });
+  const runGit: RunGit = vi.fn().mockResolvedValue({ stdout: '' });
+  const clean = { status: 'clean', blockers: [], advisories: [] } satisfies ExternalReviewResult;
+  const notConfigured = { status: 'skipped', reason: 'not_configured' } as const;
+
+  const gh = (...shas: string[]) => {
+    const queue = [...shas];
+    return vi.fn(async () => ({ stdout: `${queue.length > 1 ? queue.shift() : queue[0]}\n` }));
+  };
+  const reviewed = (
+    overrides: Partial<ReviewerFanoutResult> = {},
+    findings?: ReviewerResult['findings'],
+  ) => makeFanout({ reviewedHead: HEAD_A, ...overrides }, findings);
+  const external: Product = { ...baseProduct, review: { external: { provider: 'coderabbit' } } };
+
+  const run = (
+    overrides: Partial<Parameters<typeof runCodeReviewLoop>[0]> = {},
+    product: Product = baseProduct,
+  ) =>
+    runCodeReviewLoop({
+      externalId: 'issue_1',
+      product,
+      prUrl: PR_URL,
+      codeRepo: product.code_repos[0]!,
+      githubToken: 'token',
+      runtime: new MockAgentRuntime({ messages: [] }),
+      transition: transition as ItemTransitionFn,
+      runGit,
+      runGh: gh(HEAD_A),
+      sleep: async () => {},
+      ...overrides,
+    });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(fetchSpecForPlan).mockReset().mockResolvedValue(null);
+    vi.mocked(fanoutReviewers).mockReset().mockResolvedValue(reviewed());
+    vi.mocked(shouldRemediate).mockReset().mockReturnValue(false);
+    vi.mocked(runExternalReviewIfConfigured).mockReset().mockResolvedValue(notConfigured);
+    vi.mocked(fetchFalsePositivesCatalog).mockResolvedValue([]);
+    vi.mocked(handleRemediationResult).mockReset().mockResolvedValue({
+      status: 'done',
+      costUsd: 0,
+      durationMs: 0,
+      commentPosted: true,
+      pushed: true,
+      commitSha: HEAD_B,
+    });
+  });
+
+  it('is clean when one head was reviewed, is still current and external is not configured', async () => {
+    const result = await run();
+
+    expect(result.status).toBe('done');
+    expect(result.approval).toEqual({ verdict: 'clean', reviewedSha: HEAD_A });
+  });
+
+  it('is clean when the external reviewer returned clean for the same head', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue(clean);
+
+    const result = await run({ targetRevision: HEAD_A }, external);
+
+    expect(result.approval).toEqual({ verdict: 'clean', reviewedSha: HEAD_A });
+  });
+
+  it.each([
+    ['the head moved after the fan-out', { runGh: gh(HEAD_B) }, {}],
+    [
+      'the final head lookup fails',
+      {
+        runGh: vi.fn(async () => {
+          throw new Error('gh failed');
+        }),
+      },
+      {},
+    ],
+    ['the reviewed head is unknown', {}, { reviewedHead: undefined }],
+  ])('reports missing_evidence when %s', async (_label, overrides, fanout) => {
+    vi.mocked(fanoutReviewers).mockResolvedValue(reviewed(fanout));
+
+    const result = await run(overrides);
+
+    expect(result.status).toBe('done');
+    expect(result.approval?.verdict).toBe('missing_evidence');
+  });
+
+  it('reports missing_evidence when a reviewer wrote no review', async () => {
+    const fanout = reviewed();
+    fanout.reviewerResults[0]!.evidenceMissing = true;
+    vi.mocked(fanoutReviewers).mockResolvedValue(fanout);
+
+    const result = await run();
+
+    expect(result.approval).toEqual({ verdict: 'missing_evidence', reviewedSha: HEAD_A });
+  });
+
+  it('reports missing_evidence when the external result is for another head', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue(clean);
+
+    const result = await run(
+      { targetRevision: HEAD_A, runGh: gh(HEAD_B, HEAD_B, HEAD_A) },
+      external,
+    );
+
+    expect(result.approval?.verdict).toBe('missing_evidence');
+  });
+
+  it('is not clean when the external blockers were only suppressed', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
+      status: 'needs_fixes',
+      blockers: [
+        { id: 'x', severity: 'low', blocking: true, summary: 'flaky heartbeat timeout assertion' },
+      ],
+      advisories: [],
+    });
+    vi.mocked(fetchFalsePositivesCatalog).mockResolvedValue(
+      parseFalsePositivesCatalog(
+        '## Known pattern\n\n**Pattern:** flaky heartbeat timeout assertion\n',
+      ),
+    );
+
+    const result = await run({ targetRevision: HEAD_A }, external);
+
+    expect(result.status).toBe('done');
+    expect(result.approval).toEqual({ verdict: 'needs_fixes', reviewedSha: HEAD_A });
+  });
+
+  it('reports missing_evidence when a provider ran without a pinned revision', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue(clean);
+
+    const result = await run({}, external);
+
+    expect(result.status).toBe('done');
+    expect(result.approval).toEqual({ verdict: 'missing_evidence', reviewedSha: HEAD_A });
+  });
+
+  it.each([
+    [false, 'reviewer_unavailable'],
+    [true, 'reviewer_timeout'],
+  ])('maps a fan-out with no results (timeout: %s) to %s', async (timedOut, verdict) => {
+    const reviewerResults: ReviewerResult[] = timedOut
+      ? [
+          {
+            kind: 'code',
+            status: 'error',
+            costUsd: 0,
+            durationMs: 0,
+            commentPosted: false,
+            timedOut,
+          },
+        ]
+      : [];
+    vi.mocked(fanoutReviewers).mockResolvedValue(
+      reviewed({ status: 'error', error: 'boom', reviewerResults }),
+    );
+
+    const result = await run();
+
+    expect(result.status).toBe('error');
+    expect(result.approval).toEqual({ verdict, reviewedSha: HEAD_A });
+  });
+
+  it('maps an incomplete fan-out with results to reviewer_unavailable', async () => {
+    vi.mocked(fanoutReviewers).mockResolvedValue(reviewed({ status: 'error', error: 'boom' }));
+
+    const result = await run();
+
+    expect(result.approval?.verdict).toBe('reviewer_unavailable');
+  });
+
+  const loop = (extra: Record<string, unknown>): Product => ({
+    ...baseProduct,
+    review: { loop: extra as unknown as NonNullable<Product['review']>['loop'] },
+  });
+
+  it.each([
+    ['max_cycles', loop({ max_cycles: 1 }), undefined],
+    ['no_progress', loop({ max_cycles: 5, stop_rule: { no_progress_cycles: 1 } }), undefined],
+    [
+      'max_cycles_cumulative',
+      loop({ max_cycles: 5, max_cycles_cumulative: 1 }),
+      { cyclesTotal: 1, noProgressStreak: 0 },
+    ],
+  ])('reports an %s escalation with its reason', async (reason, product, ledger) => {
+    vi.mocked(shouldRemediate).mockReturnValue(true);
+    vi.mocked(fanoutReviewers).mockResolvedValue(
+      reviewed({}, { critical: 1, high: 0, medium: 0, low: 0, info: 0 }),
+    );
+
+    const result = await run(
+      { reviewLoopLedgerEntry: ledger as ReviewLoopLedgerEntry | undefined },
+      product,
+    );
+
+    expect(result.approval).toEqual({ verdict: 'escalated', reason, reviewedSha: HEAD_A });
+  });
+
+  it('reports an adjudication conflict as escalated', async () => {
+    vi.mocked(shouldRemediate).mockReturnValue(true);
+    vi.mocked(buildReviewAdjudicatorParams).mockReturnValue({
+      specialistId: 'review-adjudicator',
+      prompt: 'adjudicate',
+      workdir: '/tmp/ws',
+      productSlug: 'test',
+      externalId: 'issue_1',
+      permissionMode: 'bypassPermissions',
+    });
+    vi.mocked(handleReviewAdjudicatorResult)
+      .mockReset()
+      .mockResolvedValue({
+        status: 'done',
+        costUsd: 0,
+        durationMs: 0,
+        commentPosted: true,
+        parsed: { status: 'HUMAN_REQUIRED', unifiedPlan: '' },
+      } as unknown as Awaited<ReturnType<typeof handleReviewAdjudicatorResult>>);
+
+    const adjudicating = loop({ adjudication: { enabled: true } });
+    const result = await run(
+      {},
+      {
+        ...adjudicating,
+        specialists: {
+          ...adjudicating.specialists,
+          'review-adjudicator': { runtime: 'claude_code', model: 'm' },
+        },
+      },
+    );
+
+    expect(result.approval).toEqual({
+      verdict: 'escalated',
+      reason: 'adjudication_conflict',
+      reviewedSha: HEAD_A,
+    });
+  });
+
+  it.each([
+    [false, 'needs_fixes'],
+    [true, 'reviewer_timeout'],
+  ])('maps a failed remediation (timeout: %s) to %s', async (timedOut, verdict) => {
+    vi.mocked(shouldRemediate).mockReturnValue(true);
+    vi.mocked(handleRemediationResult).mockResolvedValue({
+      status: 'error',
+      costUsd: 0,
+      durationMs: 0,
+      commentPosted: false,
+      pushed: false,
+      error: 'agent failed',
+      ...(timedOut ? { timedOut } : {}),
+    });
+
+    const result = await run({}, loop({ adjudication: { enabled: false } }));
+
+    expect(result.status).toBe('error');
+    expect(result.approval).toEqual({ verdict, reviewedSha: HEAD_A });
+  });
+
+  it('reports the external escalate outcome as escalated', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
+      status: 'escalate',
+      reason: 'review_md_missing',
+    });
+
+    const result = await run({ targetRevision: HEAD_A }, external);
+
+    expect(result.approval).toEqual({
+      verdict: 'escalated',
+      reason: 'external_escalate',
+      reviewedSha: HEAD_A,
+    });
+  });
+
+  it.each([
+    ['execution_unavailable', 'reviewer_unavailable'],
+    ['timeout', 'reviewer_timeout'],
+    ['head_mismatch', 'missing_evidence'],
+    ['missing_evidence', 'missing_evidence'],
+  ])('maps a repeated external skip (%s) to %s', async (providerReason, verdict) => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
+      status: 'skipped',
+      reason: 'unavailable',
+      providerReason,
+    });
+
+    const result = await run({ targetRevision: HEAD_A }, external);
+
+    expect(result.escalationReason).toBe('external_repeated_skip');
+    expect(result.approval).toEqual({ verdict, reviewedSha: HEAD_A });
+  });
+
+  it('reports missing_evidence when the external result stays stale', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue(clean);
+    let n = 0;
+    const runGh = vi.fn(async () => ({
+      stdout: `${(0x1000 + n++).toString(16).padStart(40, '0')}\n`,
+    }));
+
+    const result = await run({ targetRevision: HEAD_A, runGh }, external);
+
+    expect(result.approval?.verdict).toBe('missing_evidence');
+  });
+
+  it('gives no verdict for a deferred external review', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
+      status: 'deferred',
+      reason: 'analysis_pending',
+    });
+
+    const result = await run(
+      { targetRevision: HEAD_A, onExternalReviewDeferred: vi.fn() },
+      external,
+    );
+
+    expect(result.status).toBe('deferred');
+    expect(result.approval).toEqual({ verdict: 'deferred' });
+  });
+
+  it('passes onReviewHead to the fan-out of every cycle', async () => {
+    vi.mocked(shouldRemediate).mockReturnValueOnce(true).mockReturnValue(false);
+    const onReviewHead = vi.fn(async () => 'proceed' as const);
+
+    await run({ onReviewHead }, loop({ adjudication: { enabled: false } }));
+
+    const calls = vi.mocked(fanoutReviewers).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls.every((call) => call[7]?.onReviewHead === onReviewHead)).toBe(true);
+  });
+
+  it('ends a held fan-out with verdict held and no remediation', async () => {
+    vi.mocked(shouldRemediate).mockReturnValue(true);
+    vi.mocked(fanoutReviewers).mockResolvedValue(
+      reviewed({ held: true, status: 'error', reviewerResults: [] }),
+    );
+
+    const result = await run({ onReviewHead: () => 'held' });
+
+    expect(result.status).toBe('error');
+    expect(result.approval).toEqual({ verdict: 'held' });
+    expect(buildRemediationParams).not.toHaveBeenCalled();
+  });
+
+  it('hands onBeforeOwnPush to both push paths', async () => {
+    vi.mocked(shouldRemediate).mockReturnValueOnce(true).mockReturnValue(false);
+    const onBeforeOwnPush = vi.fn();
+
+    await run({ onBeforeOwnPush }, loop({ adjudication: { enabled: false } }));
+
+    expect(vi.mocked(fanoutReviewers).mock.calls[0]![7]).toMatchObject({ onBeforeOwnPush });
+    expect(vi.mocked(handleRemediationResult).mock.calls[0]![9]).toBe(onBeforeOwnPush);
+  });
+
+  it('gives the summary comment the verdict and reviewed head', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
+      ...clean,
+      advisories: [{ id: 'a', severity: 'low', blocking: false, summary: 's' }],
+    });
+
+    await run({ targetRevision: HEAD_A }, external);
+
+    expect(upsertReviewLoopSummaryComment).toHaveBeenCalledWith(
+      expect.objectContaining({ verdict: 'clean', reviewedSha: HEAD_A }),
+    );
+  });
+});

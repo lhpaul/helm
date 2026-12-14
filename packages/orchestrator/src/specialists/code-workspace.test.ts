@@ -839,3 +839,61 @@ describe('pushReviewerPatches — source/artifact exclusion (real git)', () => {
     expect(committed).toContain('review.md');
   });
 });
+
+describe('pushReviewerPatches — own-push announcement (#175)', () => {
+  const opts = () => ({
+    externalId: 'HLM-42',
+    codeRepo: makeCodeRepo(),
+    workspacePath: tmpdir(),
+    githubToken: 'test-token',
+  });
+
+  const recordingGit = (order: string[]): RunGit => {
+    let committed = false;
+    return vi.fn().mockImplementation(async (args: string[]) => {
+      order.push(args[0]!);
+      if (args[0] === 'status') return { stdout: 'M  src/fix.ts\n' };
+      if (args[0] === 'commit') committed = true;
+      if (args[0] === 'rev-parse') return { stdout: committed ? 'newsha\n' : 'tipsha\n' };
+      return { stdout: '' };
+    });
+  };
+
+  it('runs after the commit and before git push, with the new and previous tips', async () => {
+    const order: string[] = [];
+    const onBeforeOwnPush = vi.fn(async (sha: string, before: string) => {
+      await Promise.resolve();
+      order.push(`hook:${sha}:${before}`);
+    });
+
+    await pushReviewerPatches({ ...opts(), onBeforeOwnPush }, recordingGit(order));
+
+    expect(order.slice(order.indexOf('commit'))).toEqual([
+      'commit',
+      'rev-parse',
+      'hook:newsha:tipsha',
+      'push',
+    ]);
+  });
+
+  it('adds no git call when the callback is absent', async () => {
+    const order: string[] = [];
+
+    await pushReviewerPatches(opts(), recordingGit(order));
+
+    expect(order).toEqual(['status', 'add', 'commit', 'rev-parse', 'push']);
+  });
+
+  it('still pushes when the callback rejects', async () => {
+    const order: string[] = [];
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await pushReviewerPatches(
+      { ...opts(), onBeforeOwnPush: () => Promise.reject(new Error('record failed')) },
+      recordingGit(order),
+    );
+
+    expect(order).toContain('push');
+    error.mockRestore();
+  });
+});

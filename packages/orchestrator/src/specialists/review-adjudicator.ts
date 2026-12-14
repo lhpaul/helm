@@ -13,6 +13,7 @@ import { postPRComment } from './pr-helpers.js';
 import { sanitizeToken } from './git-helpers.js';
 import type { RunGh } from './git-helpers.js';
 import { buildExtraHintsSection } from './extra-hints.js';
+import { APPROVAL_MARKER_RULE } from './approval-marker-rule.js';
 import { isEnoentError } from '../lib/fs-errors.js';
 import {
   ADJUDICATION_MD_FORMAT,
@@ -148,6 +149,8 @@ export function buildReviewAdjudicatorParams(
     `    ${artifactPath}`,
     '',
     'The orchestrator posts it as a PR comment and passes the unified plan to code-remediator when Status is AUTO_REMEDIATE.',
+    '',
+    APPROVAL_MARKER_RULE,
   ].join('\n');
 
   return {

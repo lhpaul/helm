@@ -4,12 +4,15 @@ import {
   buildAdvisorySummaryRows,
   formatReviewLoopSummaryComment,
 } from './summary.js';
+import type { ReviewApprovalVerdict } from './approval.js';
 import { builtInFalsePositiveEntries } from './false-positives.js';
 
 describe('formatReviewLoopSummaryComment', () => {
   it('includes marker, disposition table, and ADR-036 note', () => {
     const body = formatReviewLoopSummaryComment({
       cyclesCompleted: 2,
+      verdict: 'clean',
+      reviewedSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
       externalProvider: 'coderabbit',
       advisories: [
         {
@@ -34,6 +37,7 @@ describe('formatReviewLoopSummaryComment', () => {
   it('escapes pipe characters in table cells', () => {
     const body = formatReviewLoopSummaryComment({
       cyclesCompleted: 1,
+      verdict: 'clean',
       externalProvider: 'coderabbit',
       advisories: [
         {
@@ -49,6 +53,26 @@ describe('formatReviewLoopSummaryComment', () => {
       ],
     });
     expect(body).toContain('summary \\| with pipe');
+  });
+
+  const summaryFor = (verdict: ReviewApprovalVerdict, reviewedSha?: string) =>
+    formatReviewLoopSummaryComment({ cyclesCompleted: 1, advisories: [], verdict, reviewedSha });
+
+  it('names the reviewed SHA in the verdict line and says it is not approval', () => {
+    const body = summaryFor('clean', 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678');
+
+    expect(body).toContain('**Review verdict at `a1b2c3d`:** clean (0 blockers');
+    expect(body).toContain(
+      "_Merge readiness is Helm's approval record, which `helm/review` mirrors. This comment does not grant approval._",
+    );
+    expect(body).not.toMatch(/\bapproved\b|ready[ -]for|is ready/i);
+    expect(body).not.toContain('**Result:**');
+  });
+
+  it('never calls a pass clean when its verdict is not clean', () => {
+    const body = summaryFor('missing_evidence');
+
+    expect(body).toContain('**Review verdict (head not confirmed):** not clean — missing_evidence');
   });
 });
 

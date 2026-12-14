@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Review verdict for the server-owned approval marker (#175, part 1 of 3).**
+  The review loop result now carries `approval` (verdict and reviewed head) and
+  accepts optional `onReviewHead` / `onBeforeOwnPush` callbacks. Nothing reads
+  the verdict yet: Helm does not write `helm/review` or the
+  `ready-for-human-review` label in this change, and review behaviour is the
+  same.
+- Specialist prompts state that agents never apply that label or set that
+  status, and may report a PR as ready only from Helm's approval record.
+
+### Changed
+
+- The review-loop summary comment now gives a review verdict for the reviewed
+  commit instead of `Result: clean`, and says that it does not grant approval.
+
 ## [0.2.0] - 2026-11-24
 
 ### Upgrade notes

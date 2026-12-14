@@ -1603,6 +1603,33 @@ describe('dispatchStageHandler > early-stage remediators', () => {
     );
   });
 
+  it('threads the own-push and review-head callbacks and returns the approval (#175)', async () => {
+    const product = makeProduct();
+    product.review = { early_loop: { enabled: true } };
+    vi.mocked(shouldRemediate).mockReturnValue(false);
+    const onBeforeOwnPush = vi.fn();
+    const onReviewHead = vi.fn(async () => 'held' as const);
+    const options = { workdir, githubToken: 'tok', fetchFn: make404Fetch() };
+    const dispatch = (extra: Record<string, unknown>) =>
+      dispatchStageHandler(
+        { externalId: 'issue_1', productSlug: 'test-product', currentStage: 'spec-draft' },
+        product,
+        new MockAgentRuntime({ messages: [] }),
+        transition as ItemTransitionFn,
+        { ...options, ...extra },
+      );
+
+    const reviewed = await dispatch({ onReviewHead, onBeforeOwnPush });
+    expect(reviewed.approval).toBeDefined();
+    expect(vi.mocked(fanoutReviewers).mock.calls[0]![7]).toMatchObject({
+      onReviewHead,
+      onBeforeOwnPush,
+    });
+
+    await dispatch({ specialistId: 'spec-remediator', feedback: 'x', onBeforeOwnPush });
+    expect(runEarlyRemediation).toHaveBeenCalledWith(expect.objectContaining({ onBeforeOwnPush }));
+  });
+
   it('returns error when spec-draft reviewer cannot resolve an open draft PR', async () => {
     const product = makeProduct();
     product.review = { early_loop: { enabled: true } };

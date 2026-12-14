@@ -23,16 +23,24 @@ import { rm } from 'node:fs/promises';
 import { implBranchName, type CodeRepo, type Product } from '@helm/shared';
 import type { AgentResult, IAgentRuntime, SpawnParams } from '../runtime.js';
 import { resolveSpecialistPermissions } from './permissions.js';
-import { resolveSpecialistTimeoutMs } from './timeout.js';
+import { isSessionTimeout, resolveSpecialistTimeoutMs } from './timeout.js';
 import {
   provisionReviewerWorkspace,
   pushReviewerPatches,
   artifactFileFor,
   artifactsDirFor,
+  type OnBeforeOwnPush,
 } from './code-workspace.js';
+import { APPROVAL_MARKER_RULE } from './approval-marker-rule.js';
 import { fetchSpecForPlan, type FetchFn } from './fetch-product-context.js';
 import { postPRComment } from './pr-helpers.js';
-import { defaultRunGh, sanitizeToken, type RunGit, type RunGh } from './git-helpers.js';
+import {
+  defaultRunGh,
+  defaultRunGit,
+  sanitizeToken,
+  type RunGit,
+  type RunGh,
+} from './git-helpers.js';
 import { buildExtraHintsSection } from './extra-hints.js';
 import {
   DEFAULT_REMEDIATE_SEVERITY,
@@ -46,6 +54,7 @@ import {
   selectContractValidationFiles,
   suppressOffDiffContractDrift,
 } from '../review-loop/contract-validation-scope.js';
+import type { ReviewHeadOutcome } from '../review-loop/approval.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -76,6 +85,10 @@ export type ReviewerResult = {
   /** Full review.md body posted as the comment. Present only when a comment was posted. */
   commentBody?: string;
   error?: string;
+  /** The agent session exceeded its timeout (#175). */
+  timedOut?: boolean;
+  /** No usable review: none written, or one without a readable verdict (#175). */
+  evidenceMissing?: boolean;
 };
 
 export type ReviewerFanoutResult = {
@@ -88,6 +101,10 @@ export type ReviewerFanoutResult = {
   /** Max of all reviewer durations (parallel wall-clock). */
   durationMs: number;
   error?: string;
+  /** Commit every reviewer workspace was cloned at; absent when unconfirmed (#175). */
+  reviewedHead?: string;
+  /** `onReviewHead` did not clear the cloned head, so no reviewer ran (#175). */
+  held?: boolean;
 };
 
 export type ReviewCommentTransformInput = {
@@ -122,6 +139,13 @@ export interface FanoutReviewersOptions {
    * (this dispatch cycle > 1, or prior dispatches already reviewed it).
    */
   subsequentReviewPass?: boolean;
+  /** Called before the code-reviewer's mechanical fixes are pushed (#175). */
+  onBeforeOwnPush?: OnBeforeOwnPush;
+  /**
+   * Awaited with the cloned commit before any reviewer is spawned (#175).
+   * `held`, a rejection or an unconfirmed commit ends the fan-out.
+   */
+  onReviewHead?: (sha: string) => Promise<ReviewHeadOutcome> | ReviewHeadOutcome;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -369,6 +393,8 @@ export function buildReviewerParams(
     ...(hintsSection ? [hintsSection] : []),
     kindSpecificInstructions,
     outputInstruction,
+    '',
+    APPROVAL_MARKER_RULE,
   ].join('\n');
 
   return {
@@ -386,6 +412,32 @@ export function buildReviewerParams(
     ),
     permissions: resolveSpecialistPermissions(product, SPECIALIST_CONFIG_KEY[kind]),
   };
+}
+
+/** True when `## Summary` is followed by at least one line that is not a heading. */
+function hasSummaryText(reviewBody: string): boolean {
+  const lines = reviewBody.split('\n').map((line) => line.trim());
+  const start = lines.findIndex((line) => /^##\s+Summary$/i.test(line));
+  if (start === -1) return false;
+  const first = lines.slice(start + 1).find((line) => line !== '');
+  return first !== undefined && !first.startsWith('#');
+}
+
+/**
+ * True when a review follows REVIEW_MD_FORMAT closely enough to count as
+ * evidence (#175): text under `## Summary`, one verdict line under
+ * `## Status`, and a CHANGES_REQUESTED that names at least one severity-tagged
+ * finding. A truncated or free-form review parses as zero blockers without
+ * being clean.
+ */
+export function hasUsableReview(reviewBody: string): boolean {
+  const status =
+    /^##[ \t]+Status[ \t]*\r?\n\s*(?:\*\*)?(APPROVED|CHANGES_REQUESTED)(?:\*\*)?[ \t]*\.?[ \t]*\r?$/im.exec(
+      reviewBody,
+    )?.[1];
+  if (!status || !hasSummaryText(reviewBody)) return false;
+  if (status.toUpperCase() === 'APPROVED') return true;
+  return Object.values(parseFindings(reviewBody)).some((count) => count > 0);
 }
 
 // ── handleReviewerResult ──────────────────────────────────────────────────────
@@ -414,6 +466,7 @@ export async function handleReviewerResult(
   runGit?: RunGit,
   branchName?: string,
   transformReviewComment?: ReviewCommentTransform,
+  onBeforeOwnPush?: OnBeforeOwnPush,
 ): Promise<ReviewerResult> {
   const baseResult = {
     kind,
@@ -427,15 +480,19 @@ export async function handleReviewerResult(
       status: agentResult.status,
       commentPosted: false,
       error: `Agent finished with status '${agentResult.status}'`,
+      ...(isSessionTimeout(agentResult) ? { timedOut: true } : {}),
     };
   }
 
   // Read the review summary from the sibling artifacts directory (ADR-025) —
   // fall back to a placeholder if the agent didn't write one.
   let reviewContent: string;
+  let evidenceMissing = false;
   try {
     reviewContent = await readFile(artifactFileFor(workspacePath, `${kind}-reviewer`), 'utf-8');
+    evidenceMissing = !hasUsableReview(reviewContent);
   } catch {
+    evidenceMissing = true;
     reviewContent = [
       `# ${kind.charAt(0).toUpperCase() + kind.slice(1)} Review: ${externalId}`,
       '',
@@ -452,7 +509,14 @@ export async function handleReviewerResult(
   if (kind === 'code') {
     try {
       const pushResult = await pushReviewerPatches(
-        { externalId, codeRepo, workspacePath, githubToken, branchName },
+        {
+          externalId,
+          codeRepo,
+          workspacePath,
+          githubToken,
+          branchName,
+          ...(onBeforeOwnPush ? { onBeforeOwnPush } : {}),
+        },
         runGit,
       );
       if (pushResult.pushed && pushResult.commitSha) {
@@ -516,7 +580,55 @@ export async function handleReviewerResult(
     commentPosted: true,
     findings,
     commentBody: reviewContent,
+    ...(evidenceMissing ? { evidenceMissing } : {}),
   };
+}
+
+/**
+ * The commit all reviewer workspaces were cloned at, read before any agent
+ * runs. `undefined` when it cannot be read or the clones disagree.
+ */
+async function resolveClonedHead(
+  workspacePaths: readonly string[],
+  runGit: RunGit,
+): Promise<string | undefined> {
+  try {
+    const heads = await Promise.all(
+      workspacePaths.map(async (cwd) =>
+        (await runGit(['rev-parse', 'HEAD'], { cwd })).stdout.trim(),
+      ),
+    );
+    const [first] = heads;
+    if (!first || !/^[a-f\d]{40}$/.test(first)) return undefined;
+    return heads.every((head) => head === first) ? first : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function removeWorkspaces(workspacePaths: Map<ReviewerKind, string>): Promise<void> {
+  await Promise.allSettled(
+    [...workspacePaths.values()].flatMap((p) => [
+      rm(p, { recursive: true, force: true }),
+      rm(artifactsDirFor(p), { recursive: true, force: true }),
+    ]),
+  );
+}
+
+async function clearReviewHead(
+  onReviewHead: NonNullable<FanoutReviewersOptions['onReviewHead']>,
+  head: string | undefined,
+): Promise<boolean> {
+  if (!head) return false;
+  try {
+    return (await onReviewHead(head)) === 'proceed';
+  } catch (err) {
+    console.error(
+      '[fanout] Failed to announce the review head:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return false;
+  }
 }
 
 // ── fanoutReviewers ───────────────────────────────────────────────────────────
@@ -612,12 +724,7 @@ export async function fanoutReviewers(
 
   if (provisionErrors.length > 0) {
     // Clean up any workspaces that did provision successfully.
-    await Promise.allSettled(
-      [...workspacePaths.values()].flatMap((p) => [
-        rm(p, { recursive: true, force: true }),
-        rm(artifactsDirFor(p), { recursive: true, force: true }),
-      ]),
-    );
+    await removeWorkspaces(workspacePaths);
     return {
       reviewerResults: [],
       prUrl,
@@ -625,6 +732,24 @@ export async function fanoutReviewers(
       costUsd: 0,
       durationMs: 0,
       error: `Failed to provision reviewer workspaces: ${provisionErrors.join('; ')}`,
+    };
+  }
+
+  const reviewedHead = await resolveClonedHead(
+    [...workspacePaths.values()],
+    runGit ?? defaultRunGit,
+  );
+
+  if (options.onReviewHead && !(await clearReviewHead(options.onReviewHead, reviewedHead))) {
+    await removeWorkspaces(workspacePaths);
+    return {
+      reviewerResults: [],
+      prUrl,
+      status: 'error',
+      costUsd: 0,
+      durationMs: 0,
+      error: 'Review held: the reviewed head was not cleared for review',
+      held: true,
     };
   }
 
@@ -678,6 +803,7 @@ export async function fanoutReviewers(
           runGit,
           branchName,
           scopedTransform,
+          options.onBeforeOwnPush,
         );
         return reviewerResult;
       }),
@@ -704,12 +830,7 @@ export async function fanoutReviewers(
     }
   } finally {
     // Always clean up all provisioned workspaces, even on error.
-    await Promise.allSettled(
-      [...workspacePaths.values()].flatMap((p) => [
-        rm(p, { recursive: true, force: true }),
-        rm(artifactsDirFor(p), { recursive: true, force: true }),
-      ]),
-    );
+    await removeWorkspaces(workspacePaths);
   }
 
   // Aggregate results.
@@ -725,5 +846,6 @@ export async function fanoutReviewers(
     costUsd: totalCostUsd,
     durationMs: maxDurationMs,
     error: anyFailed && firstError ? firstError : undefined,
+    ...(reviewedHead ? { reviewedHead } : {}),
   };
 }

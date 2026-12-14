@@ -8,6 +8,7 @@ import {
   REVIEWER_TIMEOUT_MS,
   buildReviewerParams,
   handleReviewerResult,
+  hasUsableReview,
   REVIEW_MD_FORMAT,
   parseFindings,
   shouldRemediate,
@@ -1196,5 +1197,137 @@ describe('handleReviewerResult findings population', () => {
 
     expect(result.findings).toBeUndefined();
     expect(result.commentBody).toBeUndefined();
+  });
+});
+
+describe('fanoutReviewers — approval evidence (#175)', () => {
+  const HEAD = 'c'.repeat(40);
+
+  const gitAt = (heads: () => string): RunGit =>
+    vi.fn().mockImplementation(async (args: string[]) => {
+      if (args[0] === 'clone')
+        await mkdir(join(args[args.length - 1]!, '.git'), { recursive: true });
+      if (args[0] === 'rev-parse') return { stdout: `${heads()}\n` };
+      return { stdout: '' };
+    });
+
+  const fanout = (
+    runtime: IAgentRuntime,
+    runGit: RunGit,
+    extra: Parameters<typeof fanoutReviewers>[7] = {},
+  ) =>
+    fanoutReviewers(
+      'HLM-42',
+      makeProduct(),
+      PR_URL,
+      'test-token',
+      runtime,
+      runGit,
+      makeMockRunGh(),
+      { fetchFn: makeMockFetchFn(null), ...extra },
+    );
+
+  it('reports the commit every reviewer workspace was cloned at', async () => {
+    const result = await fanout(
+      makeMockRuntime(),
+      gitAt(() => HEAD),
+    );
+
+    expect(result.reviewedHead).toBe(HEAD);
+  });
+
+  it('reports no reviewed head when the clones disagree', async () => {
+    let n = 0;
+    const result = await fanout(
+      makeMockRuntime(),
+      gitAt(() => String(n++).repeat(40)),
+    );
+
+    expect(result.reviewedHead).toBeUndefined();
+  });
+
+  it('awaits onReviewHead with the cloned commit before spawning any reviewer', async () => {
+    const runtime = makeMockRuntime();
+    const onReviewHead = vi.fn(async () => {
+      expect(runtime.spawn).not.toHaveBeenCalled();
+      return 'proceed' as const;
+    });
+
+    const result = await fanout(
+      runtime,
+      gitAt(() => HEAD),
+      { onReviewHead },
+    );
+
+    expect(onReviewHead).toHaveBeenCalledWith(HEAD);
+    expect(result.held).toBeUndefined();
+    expect(runtime.spawn).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['reports held', () => HEAD, async () => 'held' as const],
+    ['rejects', () => HEAD, async () => Promise.reject(new Error('status write failed'))],
+    ['cannot be given a commit', () => '', async () => 'proceed' as const],
+  ])('runs no reviewer when onReviewHead %s', async (_label, head, onReviewHead) => {
+    const runtime = makeMockRuntime();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const result = await fanout(runtime, gitAt(head), { onReviewHead });
+
+    expect(result.held).toBe(true);
+    expect(runtime.spawn).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  const settled = (
+    agentResult: Omit<AgentResult, 'totalCostUsd' | 'durationMs'>,
+  ): IAgentRuntime => ({
+    spawn: vi.fn().mockImplementation(async (params: SpawnParams) => ({
+      id: params.specialistId,
+      status: agentResult.status,
+      onMessage: vi.fn(),
+      send: vi.fn(),
+      cancel: vi.fn(),
+      wait: vi.fn().mockResolvedValue({ ...agentResult, totalCostUsd: 0, durationMs: 1 }),
+    })),
+  });
+
+  it('flags a reviewer that finished without writing a review', async () => {
+    const result = await fanout(
+      settled({ status: 'done', finalOutput: '' }),
+      gitAt(() => HEAD),
+    );
+
+    expect(result.reviewerResults.every((r) => r.evidenceMissing)).toBe(true);
+  });
+
+  it.each([
+    ['an approved review', '## Summary\nRead the diff.\n\n## Status\nAPPROVED', true],
+    [
+      'requested changes with a tagged finding',
+      '## Summary\nOne bug.\n\n- **HIGH** · broken\n\n## Status\nCHANGES_REQUESTED\n',
+      true,
+    ],
+    [
+      'requested changes without a tagged finding',
+      '## Summary\nOne bug.\n- HIGH: x\n\n## Status\nCHANGES_REQUESTED',
+      false,
+    ],
+    ['a bare verdict', '## Status\nAPPROVED', false],
+    ['an empty summary', '## Summary\n\n## Status\nAPPROVED', false],
+    ['a truncated review', '# Code Review\n\n## Summary\nLooks', false],
+    ['the unfilled template', '## Status\nAPPROVED | CHANGES_REQUESTED', false],
+    ['an empty file', '', false],
+  ])('judges %s as evidence: %#', (_label, body, usable) => {
+    expect(hasUsableReview(body)).toBe(usable);
+  });
+
+  it('flags a reviewer session that timed out', async () => {
+    const result = await fanout(
+      settled({ status: 'error', finalOutput: '[timeout] No result received within 1ms' }),
+      gitAt(() => HEAD),
+    );
+
+    expect(result.reviewerResults.every((r) => r.timedOut)).toBe(true);
   });
 });

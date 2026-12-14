@@ -8,6 +8,7 @@ import {
   REVIEWER_TIMEOUT_MS,
   buildReviewerParams,
   handleReviewerResult,
+  hasUsableReview,
   REVIEW_MD_FORMAT,
   parseFindings,
   shouldRemediate,
@@ -1298,6 +1299,25 @@ describe('fanoutReviewers — approval evidence (#175)', () => {
     );
 
     expect(result.reviewerResults.every((r) => r.evidenceMissing)).toBe(true);
+  });
+
+  it.each([
+    ['an approved review', '## Status\nAPPROVED', true],
+    [
+      'requested changes with a tagged finding',
+      '- **HIGH** · broken\n\n## Status\nCHANGES_REQUESTED\n',
+      true,
+    ],
+    [
+      'requested changes without a tagged finding',
+      '- HIGH: x\n\n## Status\nCHANGES_REQUESTED',
+      false,
+    ],
+    ['a truncated review', '# Code Review\n\n## Summary\nLooks', false],
+    ['the unfilled template', '## Status\nAPPROVED | CHANGES_REQUESTED', false],
+    ['an empty file', '', false],
+  ])('judges %s as evidence: %#', (_label, body, usable) => {
+    expect(hasUsableReview(body)).toBe(usable);
   });
 
   it('flags a reviewer session that timed out', async () => {

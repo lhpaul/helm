@@ -347,15 +347,19 @@ async function postReviewLoopSummaryBestEffort(
  */
 async function resolveCleanApproval(
   params: RunCodeReviewLoopParams,
-  input: { fanout: ReviewerFanoutResult; externalRevision?: string },
+  input: {
+    fanout: ReviewerFanoutResult;
+    /** Set when a provider ran; `revision` is the head its result is pinned to. */
+    external?: { revision: string | undefined };
+  },
 ): Promise<ReviewApproval> {
-  const { fanout, externalRevision } = input;
+  const { fanout, external } = input;
   if (fanout.status === 'error') return fanoutFailureApproval(fanout);
   const reviewed = fanout.reviewedHead;
   if (
     !reviewed ||
     fanout.reviewerResults.some((result) => result.evidenceMissing) ||
-    (externalRevision !== undefined && externalRevision !== reviewed)
+    (external !== undefined && external.revision !== reviewed)
   ) {
     return approvalOf('missing_evidence', reviewed);
   }
@@ -1169,8 +1173,8 @@ export async function runCodeReviewLoop(
 
     const external = externalOutcome.external;
     // A result from a provider that ran must be for the head the fan-out saw.
-    const externalRevision =
-      external.status === 'skipped' ? undefined : externalOutcome.targetRevision;
+    const externalEvidence =
+      external.status === 'skipped' ? undefined : { revision: externalOutcome.targetRevision };
 
     if (external.status === 'needs_fixes') {
       const { blockers, suppressed } = await suppressFalsePositiveExternalFindings(
@@ -1180,7 +1184,10 @@ export async function runCodeReviewLoop(
         acceptedFindings,
       );
       if (blockers.length === 0) {
-        const approval = await resolveCleanApproval(params, { fanout, externalRevision });
+        const approval = await resolveCleanApproval(params, {
+          fanout,
+          external: externalEvidence,
+        });
         if (suppressed.length > 0 || external.advisories.length > 0) {
           await postReviewLoopSummaryBestEffort(params, {
             cyclesCompleted: cycle,
@@ -1326,7 +1333,10 @@ export async function runCodeReviewLoop(
       };
     }
 
-    const approval = await resolveCleanApproval(params, { fanout, externalRevision });
+    const approval = await resolveCleanApproval(params, {
+      fanout,
+      external: externalEvidence,
+    });
     if (external.status === 'clean' && external.advisories.length > 0) {
       await postReviewLoopSummaryBestEffort(params, {
         cyclesCompleted: cycle,

@@ -3670,6 +3670,15 @@ describe('approval verdict and own-head callbacks (#175)', () => {
     expect(result.approval?.verdict).toBe('missing_evidence');
   });
 
+  it('reports missing_evidence when a provider ran without a pinned revision', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue(clean);
+
+    const result = await run({}, external);
+
+    expect(result.status).toBe('done');
+    expect(result.approval).toEqual({ verdict: 'missing_evidence', reviewedSha: HEAD_A });
+  });
+
   it.each([
     [false, 'reviewer_unavailable'],
     [true, 'reviewer_timeout'],

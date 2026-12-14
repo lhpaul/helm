@@ -87,7 +87,7 @@ export type ReviewerResult = {
   error?: string;
   /** The agent session exceeded its timeout (#175). */
   timedOut?: boolean;
-  /** The agent finished without writing a review: the comment is a placeholder (#175). */
+  /** No usable review: none written, or one without a readable verdict (#175). */
   evidenceMissing?: boolean;
 };
 
@@ -414,6 +414,22 @@ export function buildReviewerParams(
   };
 }
 
+/**
+ * True when a review follows REVIEW_MD_FORMAT closely enough to count as
+ * evidence (#175): one verdict line under `## Status`, and a
+ * CHANGES_REQUESTED that names at least one severity-tagged finding. A
+ * truncated or free-form review parses as zero blockers without being clean.
+ */
+export function hasUsableReview(reviewBody: string): boolean {
+  const status =
+    /^##[ \t]+Status[ \t]*\r?\n\s*(?:\*\*)?(APPROVED|CHANGES_REQUESTED)(?:\*\*)?[ \t]*\.?[ \t]*\r?$/im.exec(
+      reviewBody,
+    )?.[1];
+  if (!status) return false;
+  if (status.toUpperCase() === 'APPROVED') return true;
+  return Object.values(parseFindings(reviewBody)).some((count) => count > 0);
+}
+
 // ── handleReviewerResult ──────────────────────────────────────────────────────
 
 /**
@@ -464,7 +480,7 @@ export async function handleReviewerResult(
   let evidenceMissing = false;
   try {
     reviewContent = await readFile(artifactFileFor(workspacePath, `${kind}-reviewer`), 'utf-8');
-    evidenceMissing = reviewContent.trim() === '';
+    evidenceMissing = !hasUsableReview(reviewContent);
   } catch {
     evidenceMissing = true;
     reviewContent = [

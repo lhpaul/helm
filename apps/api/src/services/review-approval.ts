@@ -677,6 +677,21 @@ export class ReviewApprovalService {
     );
   }
 
+  /**
+   * A success write takes time, and a newer request or push may have taken the
+   * record meanwhile. Nothing more may then be published as approved.
+   */
+  private async stillApproved(snapshot: ApprovalRecord): Promise<boolean> {
+    const latest = await this.store.get(snapshot);
+    return (
+      latest !== null &&
+      latest.state === 'success' &&
+      latest.generation === snapshot.generation &&
+      latest.lifecycle === snapshot.lifecycle &&
+      latest.reviewedSha === latest.headSha
+    );
+  }
+
   /** Writes the status, label and summary line the latest record implies. */
   async reconcileMirrors(pr: PrKey): Promise<void> {
     await this.onMirrorQueue(pr, async () => {
@@ -725,7 +740,10 @@ export class ReviewApprovalService {
           label.lifecycle !== lifecycle;
       if (stale) {
         // The label follows a `success` status, never precedes it.
-        if ((wanted && !statusWritten) || (label?.applied === wanted && this.backingOff(label))) {
+        if (
+          (wanted && !(statusWritten && (await this.stillApproved(record)))) ||
+          (label?.applied === wanted && this.backingOff(label))
+        ) {
           clean = false;
         } else {
           let ok = true;
@@ -747,7 +765,10 @@ export class ReviewApprovalService {
       const line = approvalLine(record);
       const summary = record.mirror.summary;
       if (line !== null && (summary?.line !== line || !summary.ok)) {
-        if (summary?.line === line && this.backingOff(summary)) {
+        if (
+          (wanted && !(await this.stillApproved(record))) ||
+          (summary?.line === line && this.backingOff(summary))
+        ) {
           clean = false;
         } else {
           let ok = true;

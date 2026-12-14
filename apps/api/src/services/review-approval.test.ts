@@ -502,6 +502,22 @@ describe('mirrors', () => {
     },
   );
 
+  it('publishes no label or approval line once a newer request took the record', async () => {
+    const generation = await start();
+    await service.whenIdle();
+    const release = github.block('status');
+    await service.completePass(pr, generation, clean(A));
+    await new Promise((resolve) => setImmediate(resolve));
+    await queue();
+    github.calls.length = 0;
+    release();
+    await service.whenIdle();
+
+    expect(github.calls).not.toContain('addLabel:r#7');
+    expect([...github.comments.values()].join()).not.toContain('success');
+    expect(github.statuses.get(A)?.state).toBe('pending');
+  });
+
   it('repairs an interrupted reconcile from the dirty flag', async () => {
     await approve();
     github.fail('status', 100);

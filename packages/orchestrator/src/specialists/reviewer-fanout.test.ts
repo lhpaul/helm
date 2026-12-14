@@ -1302,17 +1302,19 @@ describe('fanoutReviewers — approval evidence (#175)', () => {
   });
 
   it.each([
-    ['an approved review', '## Status\nAPPROVED', true],
+    ['an approved review', '## Summary\nRead the diff.\n\n## Status\nAPPROVED', true],
     [
       'requested changes with a tagged finding',
-      '- **HIGH** · broken\n\n## Status\nCHANGES_REQUESTED\n',
+      '## Summary\nOne bug.\n\n- **HIGH** · broken\n\n## Status\nCHANGES_REQUESTED\n',
       true,
     ],
     [
       'requested changes without a tagged finding',
-      '- HIGH: x\n\n## Status\nCHANGES_REQUESTED',
+      '## Summary\nOne bug.\n- HIGH: x\n\n## Status\nCHANGES_REQUESTED',
       false,
     ],
+    ['a bare verdict', '## Status\nAPPROVED', false],
+    ['an empty summary', '## Summary\n\n## Status\nAPPROVED', false],
     ['a truncated review', '# Code Review\n\n## Summary\nLooks', false],
     ['the unfilled template', '## Status\nAPPROVED | CHANGES_REQUESTED', false],
     ['an empty file', '', false],

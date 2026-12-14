@@ -414,18 +414,28 @@ export function buildReviewerParams(
   };
 }
 
+/** True when `## Summary` is followed by at least one line that is not a heading. */
+function hasSummaryText(reviewBody: string): boolean {
+  const lines = reviewBody.split('\n').map((line) => line.trim());
+  const start = lines.findIndex((line) => /^##\s+Summary$/i.test(line));
+  if (start === -1) return false;
+  const first = lines.slice(start + 1).find((line) => line !== '');
+  return first !== undefined && !first.startsWith('#');
+}
+
 /**
  * True when a review follows REVIEW_MD_FORMAT closely enough to count as
- * evidence (#175): one verdict line under `## Status`, and a
- * CHANGES_REQUESTED that names at least one severity-tagged finding. A
- * truncated or free-form review parses as zero blockers without being clean.
+ * evidence (#175): text under `## Summary`, one verdict line under
+ * `## Status`, and a CHANGES_REQUESTED that names at least one severity-tagged
+ * finding. A truncated or free-form review parses as zero blockers without
+ * being clean.
  */
 export function hasUsableReview(reviewBody: string): boolean {
   const status =
     /^##[ \t]+Status[ \t]*\r?\n\s*(?:\*\*)?(APPROVED|CHANGES_REQUESTED)(?:\*\*)?[ \t]*\.?[ \t]*\r?$/im.exec(
       reviewBody,
     )?.[1];
-  if (!status) return false;
+  if (!status || !hasSummaryText(reviewBody)) return false;
   if (status.toUpperCase() === 'APPROVED') return true;
   return Object.values(parseFindings(reviewBody)).some((count) => count > 0);
 }

@@ -411,6 +411,18 @@ describe('own push seen late', () => {
     expect(github.statuses.get(B)?.state).toBe('pending');
     expect(github.labels.has(LABEL)).toBe(false);
   });
+
+  it('asks again on redelivery until a pass is queued for that head', async () => {
+    const generation = await start();
+    await service.onBeforeOwnPush(pr, generation, B, A);
+    await service.completePass(pr, generation, clean(A));
+    github.heads.set(7, B);
+    await sync(A, B, 'd1');
+
+    await expect(sync(A, B, 'd1')).resolves.toBe('unreviewed');
+    await queue(B);
+    await expect(sync(A, B, 'd1')).resolves.toBe('redelivery');
+  });
 });
 
 describe('redelivery', () => {

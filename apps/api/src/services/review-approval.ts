@@ -515,7 +515,15 @@ export class ReviewApprovalService {
           after === record.headSha &&
           record.lifecycleStart?.before === before &&
           record.lifecycleStart.after === after);
-      if (redelivered) return { record: null, value: 'redelivery' };
+      if (redelivered) {
+        // A 503 asked for this delivery again: the head still has no pass.
+        const unqueued =
+          record.state === 'pending' &&
+          record.reason === 'missing_evidence' &&
+          record.headSha === after &&
+          (record.pass?.closed ?? true);
+        return { record: null, value: unqueued ? 'unreviewed' : 'redelivery' };
+      }
       if (deliveryId !== undefined) {
         record.handledDeliveries = [...record.handledDeliveries, deliveryId].slice(
           -HANDLED_DELIVERIES_CAP,

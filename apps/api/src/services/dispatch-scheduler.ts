@@ -280,7 +280,7 @@ async function queuePassForParked(input: {
     specialistId,
     prNumber,
     targetRevision,
-    github: approvals.github,
+    approvals,
   });
   if (!target) return undefined;
   return await queueParkedPass({
@@ -1299,7 +1299,7 @@ export async function acceptDispatchJob(input: {
       specialistId,
       prNumber: input.prNumber,
       targetRevision: input.targetRevision,
-      github: approvals.github,
+      approvals,
     });
   }
   if (!approvals || !target || !isReviewSpecialist(specialistId)) {

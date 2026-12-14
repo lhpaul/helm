@@ -5,13 +5,17 @@
 import { randomUUID } from 'node:crypto';
 import { implBranchName, type Product } from '@helm/shared';
 import { parseGitHubRepoUrl, type GitHubRepoRef } from './github-pr.js';
-import { normalizePrKey, type ApprovalArtifact, type PrKey } from './review-approval-store.js';
+import {
+  normalizePrKey,
+  type ApprovalArtifact,
+  type ApprovalRecord,
+  type PrKey,
+} from './review-approval-store.js';
 import {
   isPassBound,
   DEFAULT_PASS_TIMEOUT_SEC,
   type ReviewApprovalService,
 } from './review-approval.js';
-import type { ReviewGitHubClient } from './github-review.js';
 
 export type ReviewSpecialistId = 'reviewer-fanout' | 'spec-draft-reviewer' | 'plan-draft-reviewer';
 
@@ -40,9 +44,10 @@ export function passTimeoutSec(product: Product): number {
 export type ReviewTarget = { pr: PrKey; head: string };
 
 /**
- * `null` when there is no open PR to mark. Reads GitHub only for what the caller
- * does not already know, and throws when that read fails: a review must not
- * start while an earlier approval of its PR may still stand.
+ * `null` when there is no open PR to mark. The head is the PR's live one: a
+ * delayed request must not queue an old SHA while the current one reads as
+ * approved. Throws when GitHub cannot be read: a review must not start while an
+ * earlier approval may still stand.
  */
 export async function resolveReviewTarget(input: {
   product: Product;
@@ -50,25 +55,41 @@ export async function resolveReviewTarget(input: {
   specialistId: ReviewSpecialistId;
   prNumber?: number;
   targetRevision?: string;
-  github: ReviewGitHubClient;
+  approvals: ReviewApprovalService;
 }): Promise<ReviewTarget | null> {
+  const { github } = input.approvals;
   const repo = reviewRepo(input.product, input.specialistId);
   let prNumber = input.prNumber;
-  let head = prNumber === undefined ? undefined : input.targetRevision;
+  let head: string | undefined;
   if (prNumber === undefined) {
     const branch =
       input.specialistId === 'reviewer-fanout'
         ? implBranchName(input.externalId)
         : `helm/${reviewArtifact(input.specialistId)}/${input.externalId}`;
-    const found = await input.github.findOpenPullRequest(repo.owner, repo.repo, branch);
+    const found = await github.findOpenPullRequest(repo.owner, repo.repo, branch);
     if (!found) return null;
     prNumber = found.prNumber;
     head = found.headSha;
   }
   const pr = normalizePrKey({ ...repo, prNumber });
   if (!pr) return null;
-  head ??= await input.github.getPullRequestHead(pr.owner, pr.repo, pr.prNumber);
+  head ??= await github.getPullRequestHead(pr.owner, pr.repo, pr.prNumber);
+  const asked = input.targetRevision;
+  if (input.prNumber !== undefined && asked && asked !== head) {
+    const record = await input.approvals.getApproval(pr);
+    if (record && apiLagsBehind(record, head, asked)) head = asked;
+  }
   return { pr, head };
+}
+
+/** The record learned `head` replaced `live`, and the API does not show it yet. */
+function apiLagsBehind(record: ApprovalRecord, live: string, head: string): boolean {
+  if (record.headSha !== head) return false;
+  const { lifecycleStart, pass } = record;
+  return (
+    (lifecycleStart?.before === live && lifecycleStart.after === head) ||
+    (pass?.ownPushes.some((push) => push.before === live && push.sha === head) ?? false)
+  );
 }
 
 /** Webhook redeliveries of one push collapse; every other request is its own. */

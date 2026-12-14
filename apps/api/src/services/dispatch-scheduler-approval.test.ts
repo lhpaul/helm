@@ -343,6 +343,32 @@ describe('review dispatch and the approval record', () => {
     write.mockRestore();
   });
 
+  it('queues the live head for a delayed request that names an old one', async () => {
+    github.heads.set(7, B);
+
+    await schedule({ targetRevision: A });
+    await idle();
+
+    expect(runs[0]?.targetRevision).toBe(B);
+    expect(await record()).toMatchObject({ state: 'success', headSha: B, reviewedSha: B });
+    expect(github.statuses.has(A)).toBe(false);
+  });
+
+  it('trusts a head the record saw pushed while the API still lags', async () => {
+    await approvals.onSynchronize(pr, {
+      productSlug: 'p',
+      externalId: 'LEA-1',
+      artifact: 'impl',
+      before: A,
+      after: B,
+    });
+
+    await schedule({ targetRevision: B });
+    await idle();
+
+    expect(runs[0]?.targetRevision).toBe(B);
+  });
+
   it('keeps the generation of a deferred pass and closes it when the wait expires', async () => {
     loop(async ({ onExternalReviewDeferred }) => {
       await onExternalReviewDeferred!({

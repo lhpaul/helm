@@ -369,6 +369,47 @@ describe('review dispatch and the approval record', () => {
     expect(runs[0]?.targetRevision).toBe(B);
   });
 
+  it('refuses its own push when the record cannot be written first', async () => {
+    let refused: Promise<void> | undefined;
+    loop(async ({ onBeforeOwnPush }) => {
+      vi.spyOn(approvals, 'onBeforeOwnPush').mockRejectedValueOnce(new Error('disk full'));
+      refused = expect(onBeforeOwnPush!(B, A)).rejects.toThrow('could not be recorded');
+      await refused;
+      return { status: 'error' };
+    });
+
+    await schedule();
+    await idle();
+
+    await refused;
+    expect(await record()).toMatchObject({ state: 'failure', reason: 'pass_error' });
+  });
+
+  it('keeps the request id of a parked decision for its replay', async () => {
+    const first = blocked(clean);
+    loop(first.step, clean);
+    await schedule();
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    await persistReviewDispatchIntent({
+      productSlug: 'p',
+      externalId: 'LEA-1',
+      specialistId: 'reviewer-fanout',
+      prNumber: 7,
+      targetRevision: A,
+      triggeredBy: 'webhook:pr-decision-comment',
+      requestId: 'decision:d1',
+    });
+    expect(await outbox()).toMatchObject([{ requestId: 'decision:d1' }]);
+
+    first.release();
+    await vi.waitFor(async () => expect(await jobs()).toHaveLength(2));
+    await idle();
+
+    await expect(
+      schedule({ triggeredBy: 'webhook:pr-decision-comment', requestId: 'decision:d1' }),
+    ).resolves.toMatchObject({ scheduled: false });
+  });
+
   it('keeps the generation of a deferred pass and closes it when the wait expires', async () => {
     loop(async ({ onExternalReviewDeferred }) => {
       await onExternalReviewDeferred!({

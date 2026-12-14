@@ -250,6 +250,7 @@ async function persistPendingReviewDispatch(input: {
     ...(approvalGeneration !== undefined ? { approvalGeneration } : {}),
     ...(input.approvalResume ? { approvalResume: true } : {}),
     ...(input.heldForStatus ? { heldForStatus: true } : {}),
+    ...(input.requestId ? { requestId: input.requestId } : {}),
   });
   if (queueFailure) throw queueFailure.err;
 }
@@ -849,6 +850,7 @@ async function replayOnePendingReviewDispatch(input: {
       ? { approvalGeneration: intent.approvalGeneration }
       : {}),
     ...(intent.approvalResume ? { approvalResume: true } : {}),
+    ...(intent.requestId ? { requestId: intent.requestId } : {}),
   };
 
   const removeIntent = () =>
@@ -1483,7 +1485,13 @@ export async function runDispatchJob(
                 if (await isAbandoned()) {
                   throw new OwnPushRefusedError('abandoned job: push refused');
                 }
-                await approvals.onBeforeOwnPush(pass.pr, pass.generation, sha, before);
+                try {
+                  await approvals.onBeforeOwnPush(pass.pr, pass.generation, sha, before);
+                } catch (err) {
+                  // Unrecorded, its webhook would read as someone else's push.
+                  logErrorMetadata('dispatch record own push', err);
+                  throw new OwnPushRefusedError('own push could not be recorded');
+                }
               },
             }
           : {}),

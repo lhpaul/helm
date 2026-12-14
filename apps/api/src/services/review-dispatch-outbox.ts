@@ -24,6 +24,8 @@ export type ReviewDispatchIntent = {
   approvalResume?: boolean;
   /** Waiting for the `pending` status write; only the retry sweep replays it. */
   heldForStatus?: boolean;
+  /** Delivery-level request id, so its replay dedupes like the original (#175). */
+  requestId?: string;
 };
 
 export type PendingExternalReviewIntent = ReviewDispatchIntent & {

@@ -470,6 +470,18 @@ webhooksRouter.post('/webhooks/github', async (c) => {
       );
       return c.json({ error: 'Temporary failure recording the new head' }, 503);
     }
+    if (lifecycle === 'unreviewed' && parsed) {
+      try {
+        await queueUnreviewedHead(event, parsed);
+      } catch (err) {
+        console.error(
+          '[webhooks/github] Failed to queue an unreviewed head:',
+          err instanceof Error ? err.message : String(err),
+        );
+        return c.json({ error: 'Temporary failure queuing the new head' }, 503);
+      }
+      return c.json({ processed: true });
+    }
     // A stale delivery's head is gone; the push that replaced it brings its own.
     if (lifecycle === 'own' || lifecycle === 'redelivery' || lifecycle === 'stale') {
       console.info(`[webhooks/github] PR sync needs no review — ${lifecycle} push`);
@@ -1003,6 +1015,26 @@ async function applySynchronizeToApproval(
     after: event.headSha,
     deliveryId,
   });
+}
+
+/** Reviews the head Helm's own push left unapproved, whatever the item's stage. */
+async function queueUnreviewedHead(
+  event: Extract<NormalizedEvent, { type: 'pull_request_synchronized' }>,
+  branch: { kind: ReviewReadinessArtifactKind; externalId: string },
+): Promise<void> {
+  const config = await getProductConfig();
+  const request = {
+    productSlug: config.product.slug,
+    externalId: branch.externalId,
+    specialistId: specialistForReviewReadiness(branch.kind),
+    targetRevision: event.headSha,
+    prNumber: event.prNumber,
+    triggeredBy: `webhook:${branch.kind}-pr-sync`,
+  };
+  const outcome = await scheduleItemDispatch(request);
+  if (!outcome.scheduled && outcome.reason !== DUPLICATE_TARGET_REVISION) {
+    await persistReviewDispatchIntent(request);
+  }
 }
 
 /** Only Helm applies `ready-for-human-review` (#175, D2). */

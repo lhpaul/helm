@@ -55,7 +55,8 @@ export type CompletePassOutcome =
   /** Helm's own push left an unreviewed head: queue a pass for it. */
   | { kind: 'requeue'; head: string };
 
-export type SynchronizeOutcome = 'own' | 'redelivery' | 'foreign' | 'stale';
+/** `unreviewed`: Helm's own push left an approval behind; the new head needs a pass. */
+export type SynchronizeOutcome = 'own' | 'redelivery' | 'foreign' | 'stale' | 'unreviewed';
 
 /** Reasons a pass is closed without a loop result. */
 export type ClosePassReason = 'pass_timeout' | 'pass_interrupted' | 'reviewer_timeout';
@@ -535,8 +536,16 @@ export class ReviewApprovalService {
           return { record, value: 'own' };
         }
         record.headSha = after;
+        // The pass ended before the API showed this push: its approval is for
+        // the head it left behind.
+        const unreviewed = record.state === 'success' && record.reviewedSha !== after;
+        if (unreviewed) {
+          record.state = 'pending';
+          record.reason = 'missing_evidence';
+          record.reviewedSha = null;
+        }
         if (record.state === 'pending') record.statusTarget = pendingTarget(after);
-        return { record: this.touched(record), value: 'own' };
+        return { record: this.touched(record), value: unreviewed ? 'unreviewed' : 'own' };
       }
 
       // A head matching neither side means a later push replaced this one.

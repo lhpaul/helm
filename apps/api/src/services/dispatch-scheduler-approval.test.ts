@@ -162,7 +162,8 @@ afterEach(async () => {
   installReviewApprovalService(null);
   delete process.env.HELM_DATA_DIR;
   delete process.env.GITHUB_TOKEN;
-  await rm(dataRoot, { recursive: true, force: true });
+  // A finished job's outbox replay may still be writing.
+  await rm(dataRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe('review dispatch and the approval record', () => {

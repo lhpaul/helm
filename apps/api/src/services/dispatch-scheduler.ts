@@ -1126,7 +1126,10 @@ async function parkReviewPass(
   pass: ReviewPassRef,
   input: { triggeredBy: string; head?: string; held?: boolean },
 ): Promise<void> {
-  const head = input.head ?? (await getReviewApprovalService()?.getApproval(pass.pr))?.headSha;
+  const record = await getReviewApprovalService()?.getApproval(pass.pr);
+  // A newer request owns the outbox slot; do not overwrite it.
+  if (record && record.generation !== pass.generation) return;
+  const head = input.head ?? record?.headSha;
   await persistPendingReviewDispatch({
     dataRoot: ctx.dataRoot,
     productSlug: ctx.item.productSlug,

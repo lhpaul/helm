@@ -396,6 +396,23 @@ describe('own pushes', () => {
   });
 });
 
+describe('own push seen late', () => {
+  it('drops the approval when completePass still read the head before the push', async () => {
+    const generation = await start();
+    await service.onBeforeOwnPush(pr, generation, B, A);
+    await service.completePass(pr, generation, clean(A));
+    await service.whenIdle();
+    expect(await state()).toMatchObject({ state: 'success', headSha: A });
+    github.heads.set(7, B);
+
+    await expect(sync(A, B)).resolves.toBe('unreviewed');
+
+    expect(await state()).toMatchObject({ state: 'pending', headSha: B, reviewedSha: null });
+    expect(github.statuses.get(B)?.state).toBe('pending');
+    expect(github.labels.has(LABEL)).toBe(false);
+  });
+});
+
 describe('redelivery', () => {
   it('drops a redelivered or repeated push and still counts A → B → A', async () => {
     await approve();

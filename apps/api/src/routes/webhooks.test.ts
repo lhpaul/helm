@@ -3948,6 +3948,30 @@ describe('POST /api/webhooks/github', () => {
       expect(mockScheduleItemDispatch).not.toHaveBeenCalled();
     });
 
+    it('queues a pass when its own push arrives after the approval', async () => {
+      const generation = await approvals.queuePass(key, {
+        productSlug: 'test-app',
+        externalId: 'LEA-192',
+        artifact: 'impl',
+        specialistId: 'reviewer-fanout',
+        head: 'sha-a',
+        dedupeKey: 'sha-a#key',
+      });
+      await approvals.onBeforeOwnPush(key, generation, 'sha-b', 'sha-a');
+      await approvals.completePass(key, generation, { verdict: 'clean', reviewedSha: 'sha-a' });
+      github.heads.set(77, 'sha-b');
+      mockScheduleItemDispatch.mockResolvedValue({ scheduled: false, reason: 'busy' });
+
+      await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+
+      expect(mockScheduleItemDispatch).toHaveBeenCalledWith(
+        expect.objectContaining({ targetRevision: 'sha-b' }),
+      );
+      expect(mockPersistReviewDispatchIntent).toHaveBeenCalledWith(
+        expect.objectContaining({ targetRevision: 'sha-b' }),
+      );
+    });
+
     it('schedules nothing for a redelivery', async () => {
       await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
       mockScheduleItemDispatch.mockClear();

@@ -165,9 +165,9 @@ export type RunCodeReviewLoopParams = {
   /** Writes the lane's counters back after each pass and on escalation (ADR-042). */
   persistReviewLoopLedger?: PersistReviewLoopLedgerFn;
   /**
-   * Called and awaited before each reviewer fan-out with the head it is about to
-   * review (#175). `held` (or a rejection) ends the pass before any reviewer
-   * runs on that head. Not called when the head cannot be resolved.
+   * Awaited in each fan-out with the exact commit cloned for review, before any
+   * reviewer runs (#175). `held`, a rejection or a commit that cannot be
+   * established ends the pass with verdict `held`.
    */
   onReviewHead?: (sha: string) => Promise<ReviewHeadOutcome> | ReviewHeadOutcome;
   /** Called before Helm pushes its own commit to the reviewed branch (#175). */
@@ -361,22 +361,6 @@ async function resolveCleanApproval(
   }
   const head = await resolveCurrentHeadRevision(params);
   return approvalOf(head === reviewed ? 'clean' : 'missing_evidence', reviewed);
-}
-
-/** Announces the head a cycle is about to review; fails closed to `held`. */
-async function announceReviewHead(params: RunCodeReviewLoopParams): Promise<ReviewHeadOutcome> {
-  if (!params.onReviewHead) return 'proceed';
-  const head = await resolveCurrentHeadRevision(params);
-  if (!head) return 'proceed';
-  try {
-    return await params.onReviewHead(head);
-  } catch (err) {
-    console.error(
-      '[code-review-loop] Failed to announce the review head:',
-      err instanceof Error ? err.message : String(err),
-    );
-    return 'held';
-  }
 }
 
 /** The lane this run belongs to — also the false-positive catalog stage key. */
@@ -885,18 +869,6 @@ export async function runCodeReviewLoop(
         acceptedFindings,
       );
       const subsequentReviewPass = cyclesTotal > 0 || cycle > 1;
-      if ((await announceReviewHead(params)) === 'held') {
-        return {
-          status: 'error',
-          prUrl: params.prUrl,
-          costUsd: totalCost,
-          durationMs: maxDuration,
-          cyclesCompleted: cycle,
-          newStage: ranRemediation && params.mode !== 'early-artifact' ? 'code-review' : undefined,
-          error: 'Review pass held: the pending marker was not written for the current head',
-          approval: approvalOf('held'),
-        };
-      }
       const fanoutResult = await fanoutReviewers(
         params.externalId,
         params.product,
@@ -914,11 +886,25 @@ export async function runCodeReviewLoop(
             params.mode === 'early-artifact' && params.kind ? params.kind : undefined,
           subsequentReviewPass,
           ...(params.onBeforeOwnPush ? { onBeforeOwnPush: params.onBeforeOwnPush } : {}),
+          ...(params.onReviewHead ? { onReviewHead: params.onReviewHead } : {}),
         },
       );
       lastFanout = fanoutResult;
       totalCost += fanoutResult.costUsd;
       maxDuration = Math.max(maxDuration, fanoutResult.durationMs);
+
+      if (fanoutResult.held) {
+        return {
+          status: 'error',
+          prUrl: fanoutResult.prUrl,
+          costUsd: totalCost,
+          durationMs: maxDuration,
+          cyclesCompleted: cycle,
+          newStage: ranRemediation && params.mode !== 'early-artifact' ? 'code-review' : undefined,
+          error: 'Review pass held: the pending marker was not written for the reviewed head',
+          approval: approvalOf('held'),
+        };
+      }
 
       if (fanoutResult.status === 'error' && fanoutResult.reviewerResults.length === 0) {
         return {

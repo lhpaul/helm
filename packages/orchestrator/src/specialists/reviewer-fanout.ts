@@ -54,6 +54,7 @@ import {
   selectContractValidationFiles,
   suppressOffDiffContractDrift,
 } from '../review-loop/contract-validation-scope.js';
+import type { ReviewHeadOutcome } from '../review-loop/approval.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -102,6 +103,8 @@ export type ReviewerFanoutResult = {
   error?: string;
   /** Commit every reviewer workspace was cloned at; absent when unconfirmed (#175). */
   reviewedHead?: string;
+  /** `onReviewHead` did not clear the cloned head, so no reviewer ran (#175). */
+  held?: boolean;
 };
 
 export type ReviewCommentTransformInput = {
@@ -138,6 +141,11 @@ export interface FanoutReviewersOptions {
   subsequentReviewPass?: boolean;
   /** Called before the code-reviewer's mechanical fixes are pushed (#175). */
   onBeforeOwnPush?: OnBeforeOwnPush;
+  /**
+   * Awaited with the cloned commit before any reviewer is spawned (#175).
+   * `held`, a rejection or an unconfirmed commit ends the fan-out.
+   */
+  onReviewHead?: (sha: string) => Promise<ReviewHeadOutcome> | ReviewHeadOutcome;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -572,6 +580,31 @@ async function resolveClonedHead(
   }
 }
 
+async function removeWorkspaces(workspacePaths: Map<ReviewerKind, string>): Promise<void> {
+  await Promise.allSettled(
+    [...workspacePaths.values()].flatMap((p) => [
+      rm(p, { recursive: true, force: true }),
+      rm(artifactsDirFor(p), { recursive: true, force: true }),
+    ]),
+  );
+}
+
+async function clearReviewHead(
+  onReviewHead: NonNullable<FanoutReviewersOptions['onReviewHead']>,
+  head: string | undefined,
+): Promise<boolean> {
+  if (!head) return false;
+  try {
+    return (await onReviewHead(head)) === 'proceed';
+  } catch (err) {
+    console.error(
+      '[fanout] Failed to announce the review head:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return false;
+  }
+}
+
 // ── fanoutReviewers ───────────────────────────────────────────────────────────
 
 /**
@@ -665,12 +698,7 @@ export async function fanoutReviewers(
 
   if (provisionErrors.length > 0) {
     // Clean up any workspaces that did provision successfully.
-    await Promise.allSettled(
-      [...workspacePaths.values()].flatMap((p) => [
-        rm(p, { recursive: true, force: true }),
-        rm(artifactsDirFor(p), { recursive: true, force: true }),
-      ]),
-    );
+    await removeWorkspaces(workspacePaths);
     return {
       reviewerResults: [],
       prUrl,
@@ -685,6 +713,19 @@ export async function fanoutReviewers(
     [...workspacePaths.values()],
     runGit ?? defaultRunGit,
   );
+
+  if (options.onReviewHead && !(await clearReviewHead(options.onReviewHead, reviewedHead))) {
+    await removeWorkspaces(workspacePaths);
+    return {
+      reviewerResults: [],
+      prUrl,
+      status: 'error',
+      costUsd: 0,
+      durationMs: 0,
+      error: 'Review held: the reviewed head was not cleared for review',
+      held: true,
+    };
+  }
 
   // All workspaces provisioned — spawn all 3 agents in parallel.
   const reviewerResults: ReviewerResult[] = [];
@@ -763,12 +804,7 @@ export async function fanoutReviewers(
     }
   } finally {
     // Always clean up all provisioned workspaces, even on error.
-    await Promise.allSettled(
-      [...workspacePaths.values()].flatMap((p) => [
-        rm(p, { recursive: true, force: true }),
-        rm(artifactsDirFor(p), { recursive: true, force: true }),
-      ]),
-    );
+    await removeWorkspaces(workspacePaths);
   }
 
   // Aggregate results.

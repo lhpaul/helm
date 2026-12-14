@@ -1210,7 +1210,11 @@ describe('fanoutReviewers — approval evidence (#175)', () => {
       return { stdout: '' };
     });
 
-  const fanout = (runtime: IAgentRuntime, runGit: RunGit) =>
+  const fanout = (
+    runtime: IAgentRuntime,
+    runGit: RunGit,
+    extra: Parameters<typeof fanoutReviewers>[7] = {},
+  ) =>
     fanoutReviewers(
       'HLM-42',
       makeProduct(),
@@ -1219,7 +1223,7 @@ describe('fanoutReviewers — approval evidence (#175)', () => {
       runtime,
       runGit,
       makeMockRunGh(),
-      { fetchFn: makeMockFetchFn(null) },
+      { fetchFn: makeMockFetchFn(null), ...extra },
     );
 
   it('reports the commit every reviewer workspace was cloned at', async () => {
@@ -1239,6 +1243,39 @@ describe('fanoutReviewers — approval evidence (#175)', () => {
     );
 
     expect(result.reviewedHead).toBeUndefined();
+  });
+
+  it('awaits onReviewHead with the cloned commit before spawning any reviewer', async () => {
+    const runtime = makeMockRuntime();
+    const onReviewHead = vi.fn(async () => {
+      expect(runtime.spawn).not.toHaveBeenCalled();
+      return 'proceed' as const;
+    });
+
+    const result = await fanout(
+      runtime,
+      gitAt(() => HEAD),
+      { onReviewHead },
+    );
+
+    expect(onReviewHead).toHaveBeenCalledWith(HEAD);
+    expect(result.held).toBeUndefined();
+    expect(runtime.spawn).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['reports held', () => HEAD, async () => 'held' as const],
+    ['rejects', () => HEAD, async () => Promise.reject(new Error('status write failed'))],
+    ['cannot be given a commit', () => '', async () => 'proceed' as const],
+  ])('runs no reviewer when onReviewHead %s', async (_label, head, onReviewHead) => {
+    const runtime = makeMockRuntime();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const result = await fanout(runtime, gitAt(head), { onReviewHead });
+
+    expect(result.held).toBe(true);
+    expect(runtime.spawn).not.toHaveBeenCalled();
+    error.mockRestore();
   });
 
   const settled = (

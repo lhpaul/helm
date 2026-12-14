@@ -1609,8 +1609,7 @@ describe('dispatchStageHandler > early-stage remediators', () => {
     vi.mocked(shouldRemediate).mockReturnValue(false);
     const onBeforeOwnPush = vi.fn();
     const onReviewHead = vi.fn(async () => 'held' as const);
-    const runGh = vi.fn(async () => ({ stdout: `${'a'.repeat(40)}\n` }));
-    const options = { workdir, githubToken: 'tok', fetchFn: make404Fetch(), runGh };
+    const options = { workdir, githubToken: 'tok', fetchFn: make404Fetch() };
     const dispatch = (extra: Record<string, unknown>) =>
       dispatchStageHandler(
         { externalId: 'issue_1', productSlug: 'test-product', currentStage: 'spec-draft' },
@@ -1620,13 +1619,12 @@ describe('dispatchStageHandler > early-stage remediators', () => {
         { ...options, ...extra },
       );
 
-    const held = await dispatch({ onReviewHead });
-    expect(onReviewHead).toHaveBeenCalledWith('a'.repeat(40));
-    expect(held.approval).toEqual({ verdict: 'held' });
-    expect(fanoutReviewers).not.toHaveBeenCalled();
-
-    await dispatch({ onBeforeOwnPush });
-    expect(vi.mocked(fanoutReviewers).mock.calls[0]![7]).toMatchObject({ onBeforeOwnPush });
+    const reviewed = await dispatch({ onReviewHead, onBeforeOwnPush });
+    expect(reviewed.approval).toBeDefined();
+    expect(vi.mocked(fanoutReviewers).mock.calls[0]![7]).toMatchObject({
+      onReviewHead,
+      onBeforeOwnPush,
+    });
 
     await dispatch({ specialistId: 'spec-remediator', feedback: 'x', onBeforeOwnPush });
     expect(runEarlyRemediation).toHaveBeenCalledWith(expect.objectContaining({ onBeforeOwnPush }));

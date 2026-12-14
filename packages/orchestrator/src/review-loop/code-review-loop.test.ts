@@ -3851,51 +3851,28 @@ describe('approval verdict and own-head callbacks (#175)', () => {
     expect(result.approval).toEqual({ verdict: 'deferred' });
   });
 
-  it('awaits onReviewHead with the current head before each cycle', async () => {
-    const order: string[] = [];
+  it('passes onReviewHead to the fan-out of every cycle', async () => {
     vi.mocked(shouldRemediate).mockReturnValueOnce(true).mockReturnValue(false);
-    vi.mocked(fanoutReviewers).mockImplementation(async () => {
-      order.push('fanout');
-      return reviewed({ reviewedHead: HEAD_B });
-    });
-    const onReviewHead = vi.fn(async (sha: string) => {
-      await Promise.resolve();
-      order.push(`head:${sha}`);
-      return 'proceed' as const;
-    });
+    const onReviewHead = vi.fn(async () => 'proceed' as const);
 
-    const result = await run(
-      { onReviewHead, runGh: gh(HEAD_A, HEAD_B) },
-      loop({ adjudication: { enabled: false } }),
+    await run({ onReviewHead }, loop({ adjudication: { enabled: false } }));
+
+    const calls = vi.mocked(fanoutReviewers).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls.every((call) => call[7]?.onReviewHead === onReviewHead)).toBe(true);
+  });
+
+  it('ends a held fan-out with verdict held and no remediation', async () => {
+    vi.mocked(shouldRemediate).mockReturnValue(true);
+    vi.mocked(fanoutReviewers).mockResolvedValue(
+      reviewed({ held: true, status: 'error', reviewerResults: [] }),
     );
 
-    expect(order).toEqual([`head:${HEAD_A}`, 'fanout', `head:${HEAD_B}`, 'fanout']);
-    expect(result.approval).toEqual({ verdict: 'clean', reviewedSha: HEAD_B });
-  });
+    const result = await run({ onReviewHead: () => 'held' });
 
-  it.each([
-    ['reports held', vi.fn(async () => 'held' as const)],
-    ['rejects', vi.fn(async () => Promise.reject(new Error('status write failed')))],
-  ])('holds the pass without running reviewers when onReviewHead %s', async (_label, hook) => {
-    const result = await run({ onReviewHead: hook });
-
-    expect(fanoutReviewers).not.toHaveBeenCalled();
     expect(result.status).toBe('error');
     expect(result.approval).toEqual({ verdict: 'held' });
-  });
-
-  it('does not call onReviewHead when the head cannot be resolved', async () => {
-    const onReviewHead = vi.fn(async () => 'held' as const);
-
-    await run({
-      onReviewHead,
-      runGh: vi.fn(async () => {
-        throw new Error('gh failed');
-      }),
-    });
-
-    expect(onReviewHead).not.toHaveBeenCalled();
-    expect(fanoutReviewers).toHaveBeenCalledTimes(1);
+    expect(buildRemediationParams).not.toHaveBeenCalled();
   });
 
   it('hands onBeforeOwnPush to both push paths', async () => {

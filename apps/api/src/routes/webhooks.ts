@@ -489,7 +489,12 @@ webhooksRouter.post('/webhooks/github', async (c) => {
     }
     // For a PR with a record, own pushes were matched above: the sender no
     // longer decides whether a new head is reviewed.
-    const ignoredSender = lifecycle !== 'foreign' && isOrchestratorSender(event.senderLogin);
+    const newHead = lifecycle === 'foreign' || lifecycle === 'unqueued';
+    const ignoredSender = !newHead && isOrchestratorSender(event.senderLogin);
+    // The record already counts this delivery: a head left without a pass needs
+    // the redelivery.
+    const retryLater = () =>
+      c.json({ error: 'Temporary failure queuing the review of the new head' }, 503);
     if (parsed?.kind === 'impl') {
       if (ignoredSender) {
         console.info(
@@ -534,6 +539,7 @@ webhooksRouter.post('/webhooks/github', async (c) => {
             '[webhooks/github] Failed to schedule impl PR sync dispatch:',
             err instanceof Error ? err.message : String(err),
           );
+          if (newHead) return retryLater();
         }
       }
     } else if (parsed?.kind === 'spec' || parsed?.kind === 'plan') {
@@ -634,6 +640,7 @@ webhooksRouter.post('/webhooks/github', async (c) => {
             '[webhooks/github] Failed to schedule draft PR sync dispatch:',
             err instanceof Error ? err.message : String(err),
           );
+          if (newHead) return retryLater();
         }
       }
     }

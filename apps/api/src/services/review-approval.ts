@@ -55,8 +55,17 @@ export type CompletePassOutcome =
   /** Helm's own push left an unreviewed head: queue a pass for it. */
   | { kind: 'requeue'; head: string };
 
-/** `unreviewed`: Helm's own push left an approval behind; the new head needs a pass. */
-export type SynchronizeOutcome = 'own' | 'redelivery' | 'foreign' | 'stale' | 'unreviewed';
+/**
+ * `unreviewed`: Helm's own push left an approval behind; the new head needs a
+ * pass. `unqueued`: a redelivery for a new head that still has none.
+ */
+export type SynchronizeOutcome =
+  | 'own'
+  | 'redelivery'
+  | 'foreign'
+  | 'stale'
+  | 'unreviewed'
+  | 'unqueued';
 
 /** Reasons a pass is closed without a loop result. */
 export type ClosePassReason = 'pass_timeout' | 'pass_interrupted' | 'reviewer_timeout';
@@ -516,13 +525,17 @@ export class ReviewApprovalService {
           record.lifecycleStart?.before === before &&
           record.lifecycleStart.after === after);
       if (redelivered) {
-        // A 503 asked for this delivery again: the head still has no pass.
-        const unqueued =
-          record.state === 'pending' &&
-          record.reason === 'missing_evidence' &&
-          record.headSha === after &&
-          (record.pass?.closed ?? true);
-        return { record: null, value: unqueued ? 'unreviewed' : 'redelivery' };
+        // The first attempt may have failed to queue this head (503): while it
+        // has no pass, the redelivery schedules one.
+        const pass = record.pass;
+        const queued = pass !== null && !pass.closed && pass.lifecycle === record.lifecycle;
+        if (record.state !== 'pending' || record.headSha !== after || queued) {
+          return { record: null, value: 'redelivery' };
+        }
+        return {
+          record: null,
+          value: record.reason === 'missing_evidence' ? 'unreviewed' : 'unqueued',
+        };
       }
       if (deliveryId !== undefined) {
         record.handledDeliveries = [...record.handledDeliveries, deliveryId].slice(

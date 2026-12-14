@@ -3972,13 +3972,34 @@ describe('POST /api/webhooks/github', () => {
       );
     });
 
-    it('schedules nothing for a redelivery', async () => {
+    it('schedules nothing for a redelivery once the head has a pass', async () => {
       await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+      await approvals.queuePass(key, {
+        productSlug: 'test-app',
+        externalId: 'LEA-192',
+        artifact: 'impl',
+        specialistId: 'reviewer-fanout',
+        head: 'sha-b',
+        dedupeKey: 'sha-b#1#sync',
+      });
       mockScheduleItemDispatch.mockClear();
 
       await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
 
       expect(mockScheduleItemDispatch).not.toHaveBeenCalled();
+      expect((await approvals.getApproval(key))?.lifecycle).toBe(1);
+    });
+
+    it('answers 503 when the new head cannot be queued, and the redelivery retries', async () => {
+      await approve();
+      mockScheduleItemDispatch.mockRejectedValueOnce(new Error('disk full'));
+
+      const failed = await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+      const retried = await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+
+      expect(failed.status).toBe(503);
+      expect(retried.status).toBe(200);
+      expect(mockScheduleItemDispatch).toHaveBeenCalledTimes(2);
       expect((await approvals.getApproval(key))?.lifecycle).toBe(1);
     });
 

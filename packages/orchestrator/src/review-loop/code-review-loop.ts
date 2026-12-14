@@ -1184,10 +1184,12 @@ export async function runCodeReviewLoop(
         acceptedFindings,
       );
       if (blockers.length === 0) {
-        const approval = await resolveCleanApproval(params, {
-          fanout,
-          external: externalEvidence,
-        });
+        // Suppression clears the gate, not the marker: approval needs the
+        // external reviewer itself to have returned `clean` (#175 plan).
+        const approval =
+          fanout.status === 'error'
+            ? fanoutFailureApproval(fanout)
+            : approvalOf('needs_fixes', fanout.reviewedHead);
         if (suppressed.length > 0 || external.advisories.length > 0) {
           await postReviewLoopSummaryBestEffort(params, {
             cyclesCompleted: cycle,

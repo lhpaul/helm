@@ -3670,6 +3670,26 @@ describe('approval verdict and own-head callbacks (#175)', () => {
     expect(result.approval?.verdict).toBe('missing_evidence');
   });
 
+  it('is not clean when the external blockers were only suppressed', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
+      status: 'needs_fixes',
+      blockers: [
+        { id: 'x', severity: 'low', blocking: true, summary: 'flaky heartbeat timeout assertion' },
+      ],
+      advisories: [],
+    });
+    vi.mocked(fetchFalsePositivesCatalog).mockResolvedValue(
+      parseFalsePositivesCatalog(
+        '## Known pattern\n\n**Pattern:** flaky heartbeat timeout assertion\n',
+      ),
+    );
+
+    const result = await run({ targetRevision: HEAD_A }, external);
+
+    expect(result.status).toBe('done');
+    expect(result.approval).toEqual({ verdict: 'needs_fixes', reviewedSha: HEAD_A });
+  });
+
   it('reports missing_evidence when a provider ran without a pinned revision', async () => {
     vi.mocked(runExternalReviewIfConfigured).mockResolvedValue(clean);
 

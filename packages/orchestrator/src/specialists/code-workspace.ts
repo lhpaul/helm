@@ -87,6 +87,9 @@ export type OpenCodePRResult = {
  */
 export type OnBeforeOwnPush = (sha: string, before: string) => Promise<void> | void;
 
+/** Thrown by `onBeforeOwnPush` to stop the push: the pass was abandoned (#175). */
+export class OwnPushRefusedError extends Error {}
+
 export type PushReviewerPatchesOpts = {
   onBeforeOwnPush?: OnBeforeOwnPush;
   externalId: string;
@@ -594,6 +597,7 @@ export async function announceOwnPush(
   try {
     await onBeforeOwnPush(sha, before);
   } catch (err) {
+    if (err instanceof OwnPushRefusedError) throw err;
     console.error(
       '[code-workspace] Own push was not recorded:',
       err instanceof Error ? err.message : String(err),

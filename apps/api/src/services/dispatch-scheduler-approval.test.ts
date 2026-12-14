@@ -33,6 +33,7 @@ import { dispatchStageHandler, resolveSpecialistId } from '@helm/orchestrator';
 import { app } from '../app.js';
 import { TEST_API_TOKEN } from '../test-support/operator-token.js';
 import { getItemStore, getProductRegistry } from './index.js';
+import { transitionItem } from './item-service.js';
 import { JobStore } from './job-store.js';
 import {
   closeInterruptedReviewPasses,
@@ -73,12 +74,14 @@ const clean: Loop = async ({ targetRevision }) => ({
   approval: { verdict: 'clean', reviewedSha: targetRevision },
 });
 const runs: LoopOptions[] = [];
+const transitions: Array<(transition: unknown) => Promise<unknown>> = [];
 
 function loop(...steps: Loop[]): void {
   let call = 0;
   vi.mocked(dispatchStageHandler).mockImplementation((async (...args: unknown[]) => {
     const options = args[4] as LoopOptions;
     runs.push(options);
+    transitions.push(args[3] as (transition: unknown) => Promise<unknown>);
     const step = steps[Math.min(call, steps.length - 1)]!;
     call += 1;
     return { specialistId: 'reviewer-fanout', costUsd: 0, durationMs: 0, ...(await step(options)) };
@@ -123,6 +126,7 @@ const outbox = async () => (await getReviewDispatchOutbox(dataRoot)).list();
 beforeEach(async () => {
   vi.clearAllMocks();
   runs.length = 0;
+  transitions.length = 0;
   dataRoot = join(tmpdir(), `helm-sched-approval-${randomUUID()}`);
   await mkdir(join(dataRoot, 'jobs'), { recursive: true });
   process.env.HELM_DATA_DIR = dataRoot;
@@ -386,6 +390,13 @@ describe('review dispatch and the approval record', () => {
       vi.useRealTimers();
     }
     expect(await record()).toMatchObject({ state: 'failure', reason: 'pass_timeout' });
+    // The hung job is still running: its loop may do nothing more.
+    await expect(runs[0]!.onReviewHead!(A)).resolves.toBe('held');
+    await expect(runs[0]!.onBeforeOwnPush!(B, A)).rejects.toThrow('push refused');
+    await expect(transitions[0]!({ externalId: 'LEA-1', toStage: 'remediation' })).rejects.toThrow(
+      'transition refused',
+    );
+    expect(transitionItem).not.toHaveBeenCalled();
 
     await schedule({ triggeredBy: 'api:dispatch' });
     await vi.waitFor(async () => expect((await record()).reason).toBe('needs_fixes'));

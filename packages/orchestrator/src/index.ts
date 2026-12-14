@@ -31,6 +31,7 @@ export type {
   ReviewHeadOutcome,
 } from './review-loop/approval.js';
 export type { OnBeforeOwnPush } from './specialists/code-workspace.js';
+export { OwnPushRefusedError } from './specialists/code-workspace.js';
 export type { RunExternalReviewDeps } from './external-review/run.js';
 export {
   decisionMatchesLatestAdjudication,

@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { GitHubNotFoundError, LinearNotFoundError } from '@helm/adapters';
 import {
+  OwnPushRefusedError,
   dispatchStageHandler,
   resolveSpecialistId,
   stageForJobSpecialist,
@@ -1418,6 +1419,11 @@ export async function runDispatchJob(
       }
     };
 
+    // An abandoned review job may still be running (#175). Another may already
+    // hold its slot, so it gets no further side effects.
+    const isAbandoned = async (): Promise<boolean> =>
+      pass !== undefined && (await jobStore.getJob(job.jobId))?.abandoned === true;
+
     // Re-read item state so decisions recorded after enqueue are visible in this run.
     const store = await getItemStore(ctx.item.productSlug);
     const freshItem = (await store.get(ctx.item.externalId)) ?? ctx.item;
@@ -1430,7 +1436,10 @@ export async function runDispatchJob(
       },
       ctx.product,
       runtime,
-      (transition) => transitionItem({ ...transition, productSlug: freshItem.productSlug }),
+      async (transition) => {
+        if (await isAbandoned()) throw new Error('abandoned job: transition refused');
+        return transitionItem({ ...transition, productSlug: freshItem.productSlug });
+      },
       {
         workdir: ctx.workdir,
         dataRoot: ctx.dataRoot,
@@ -1462,9 +1471,17 @@ export async function runDispatchJob(
         targetRevision: job.targetRevision,
         ...(approvals && pass
           ? {
-              onReviewHead: (sha: string) => approvals.onReviewHead(pass.pr, pass.generation, sha),
-              onBeforeOwnPush: (sha: string, before: string) =>
-                approvals.onBeforeOwnPush(pass.pr, pass.generation, sha, before),
+              // `held` ends the loop before its next review cycle.
+              onReviewHead: async (sha: string) =>
+                (await isAbandoned())
+                  ? ('held' as const)
+                  : approvals.onReviewHead(pass.pr, pass.generation, sha),
+              onBeforeOwnPush: async (sha: string, before: string) => {
+                if (await isAbandoned()) {
+                  throw new OwnPushRefusedError('abandoned job: push refused');
+                }
+                await approvals.onBeforeOwnPush(pass.pr, pass.generation, sha, before);
+              },
             }
           : {}),
         // ADR-042 — lifetime review budget: seeded from the item and written
@@ -1482,6 +1499,7 @@ export async function runDispatchJob(
         // readiness webhook that lands mid-poll has an intent to match. Same
         // outbox slot as the defer write below, so that one is an upsert.
         onExternalReviewPending: async (intent) => {
+          if (await isAbandoned()) return;
           await persistPendingExternalReview({
             dataRoot: ctx.dataRoot,
             intent,
@@ -1491,7 +1509,7 @@ export async function runDispatchJob(
         },
         onExternalReviewSettled: async (intent) => {
           const targetRevision = intent.targetRevision;
-          if (!targetRevision) return;
+          if (!targetRevision || (await isAbandoned())) return;
           await clearPendingExternalReviewIn(await getReviewDispatchOutbox(ctx.dataRoot), {
             productSlug: intent.productSlug,
             externalId: intent.externalId,
@@ -1511,6 +1529,7 @@ export async function runDispatchJob(
           });
         },
         onExternalReviewDeferred: async (intent) => {
+          if (await isAbandoned()) return;
           const stored = await persistPendingExternalReview({
             dataRoot: ctx.dataRoot,
             intent,

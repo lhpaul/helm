@@ -3,7 +3,13 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { checkProductReadiness, resolveSpecialistId } from '@helm/orchestrator';
 import { getProductRegistry, getItemStore, getJobStore } from '../services/index.js';
-import { runDispatchJob } from '../services/dispatch-scheduler.js';
+import {
+  acceptDispatchJob,
+  inferEarlyLoopDraftReviewer,
+  runDispatchJob,
+} from '../services/dispatch-scheduler.js';
+import { getReviewApprovalService } from '../services/review-approval.js';
+import { isReviewSpecialist } from '../services/review-pass.js';
 import { validateExternalId } from '../lib/http-errors.js';
 import { readGitHubTokenFromEnv } from '../lib/github-token.js';
 
@@ -140,12 +146,41 @@ dispatchRouter.post('/products/:slug/items/:externalId/dispatch', async (c) => {
     return c.json({ error: 'Failed to load job store' }, 500);
   }
 
-  const outcome = await jobStore.createJobIfNoRunning({
-    productSlug: slug,
-    externalId,
-    specialistId: bodyResult.data.specialistId ?? 'auto',
-    targetRevision: bodyResult.data.targetRevision,
-  });
+  // With the approval marker installed, the record is per reviewed PR, so the
+  // specialist the dispatcher would infer has to be known here (#175).
+  const reviewSpecialist =
+    getReviewApprovalService() === null
+      ? undefined
+      : (resolvedSpecialist ?? inferEarlyLoopDraftReviewer(product, item));
+  let accepted: Awaited<ReturnType<typeof acceptDispatchJob>> | undefined;
+  if (isReviewSpecialist(reviewSpecialist)) {
+    try {
+      accepted = await acceptDispatchJob({
+        product,
+        productSlug: slug,
+        externalId,
+        specialistId: reviewSpecialist,
+        targetRevision: bodyResult.data.targetRevision,
+        triggeredBy: 'api:dispatch',
+      });
+    } catch (err) {
+      console.error(
+        '[dispatch] Failed to queue the review pass:',
+        err instanceof Error ? err.message : String(err),
+      );
+      return c.json({ error: 'Unable to queue the review pass' }, 502);
+    }
+  }
+  // Only a resume can be superseded, and this route never resumes.
+  const review = accepted && !('superseded' in accepted) ? accepted : undefined;
+  const outcome =
+    review?.outcome ??
+    (await jobStore.createJobIfNoRunning({
+      productSlug: slug,
+      externalId,
+      specialistId: bodyResult.data.specialistId ?? 'auto',
+      targetRevision: bodyResult.data.targetRevision,
+    }));
   if ('conflict' in outcome) {
     return c.json(
       {
@@ -171,9 +206,10 @@ dispatchRouter.post('/products/:slug/items/:externalId/dispatch', async (c) => {
     item,
     workdir,
     dataRoot,
-    specialistId: resolvedSpecialist,
+    specialistId: review ? reviewSpecialist : resolvedSpecialist,
     feedback: bodyResult.data.feedback,
     githubToken: readGitHubTokenFromEnv(),
+    ...(review?.approvalPass ? { approvalPass: review.approvalPass } : {}),
   });
 
   return c.json({ jobId: job.jobId, status: 'running' }, 202);

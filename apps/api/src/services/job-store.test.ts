@@ -476,3 +476,36 @@ describe('usage records', () => {
     expect((await store.getJob(job.jobId))?.usage).toHaveLength(1);
   });
 });
+
+describe('approval marker job fields (#175)', () => {
+  const input = { ...BASE_INPUT, targetRevision: 'sha-1' };
+
+  it('dedupes on dedupeKey when given, on targetRevision otherwise', async () => {
+    const first = await store.createJobIfNoRunning({ ...input, dedupeKey: 'sha-1#0#sync' });
+    if (!('job' in first)) throw new Error('expected a job');
+    await store.updateJob(first.job.jobId, { status: 'done' });
+
+    await expect(
+      store.createJobIfNoRunning({ ...input, dedupeKey: 'sha-1#0#sync' }),
+    ).resolves.toMatchObject({ duplicate: true });
+    await expect(
+      store.createJobIfNoRunning({ ...input, dedupeKey: 'sha-1#2#sync' }),
+    ).resolves.toHaveProperty('job');
+  });
+
+  it('frees the item for an abandoned job and keeps its status on late completion', async () => {
+    const job = await store.createJob(input);
+    await expect(store.abandonJob(job.jobId, 'abandoned: pass timeout')).resolves.toBe(true);
+    await expect(store.createJobIfNoRunning(input)).resolves.toHaveProperty('job');
+
+    await store.updateJob(job.jobId, { status: 'done', finishedAt: 'later' });
+
+    expect(await store.getJob(job.jobId)).toMatchObject({
+      status: 'error',
+      error: 'abandoned: pass timeout',
+      abandoned: true,
+      lateResult: { status: 'done', finishedAt: 'later' },
+    });
+    await expect(store.abandonJob(job.jobId, 'again')).resolves.toBe(false);
+  });
+});

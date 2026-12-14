@@ -6,6 +6,7 @@ import {
   stageForJobSpecialist,
   UsageRecordingRuntime,
   type DeferredExternalReviewIntent,
+  type DispatchResult,
   type RunExternalReviewDeps,
 } from '@helm/orchestrator';
 import { parseArtifactBranch, type Product } from '@helm/shared';
@@ -37,11 +38,26 @@ import {
 import { createGitHubBugbotReviewLoader } from './bugbot-review-loader.js';
 import { createGitHubCodeRabbitReviewLoader } from './coderabbit-review-loader.js';
 import { createGitHubCodexGitHubReviewLoader } from './codex-github-review-loader.js';
+import { getReviewApprovalService } from './review-approval.js';
+import type { PrKey } from './review-approval-store.js';
+import {
+  continuablePass,
+  isReviewSpecialist,
+  passTimeoutSec,
+  queueParkedPass,
+  resolveReviewTarget,
+  reviewArtifact,
+  reviewDedupeKey,
+  reviewRepo,
+  reviewRequestKind,
+  type ReviewTarget,
+} from './review-pass.js';
 
 const DISPATCH_UNAVAILABLE = 'Unable to schedule dispatch';
 export const DUPLICATE_TARGET_REVISION = 'Duplicate target revision';
 export const DRAFT_REVIEWER_NO_LONGER_APPLICABLE = 'Draft reviewer no longer applicable';
 export const NO_MATCHING_PENDING_EXTERNAL_REVIEW = 'No matching pending external review';
+export const REVIEW_PASS_SUPERSEDED = 'Review pass superseded';
 /** Parked early-loop intents may be replayed before the item reaches draft stage. */
 const DRAFT_REVIEWER_NOT_YET_APPLICABLE = 'Draft reviewer not yet applicable';
 
@@ -115,7 +131,7 @@ function parseGitHubPrNumber(prUrl: string | undefined): number | null {
   return Number.parseInt(match[1]!, 10);
 }
 
-function inferEarlyLoopDraftReviewer(
+export function inferEarlyLoopDraftReviewer(
   product: Product,
   item: ItemState,
 ): 'spec-draft-reviewer' | 'plan-draft-reviewer' | undefined {
@@ -205,7 +221,12 @@ async function persistPendingReviewDispatch(input: {
   targetRevision?: string;
   expiresAt?: string;
   triggeredBy: string;
+  requestId?: string;
+  approvalGeneration?: number;
+  approvalResume?: boolean;
+  heldForStatus?: boolean;
 }): Promise<void> {
+  const approvalGeneration = input.approvalGeneration ?? (await queuePassForParked(input));
   const outbox = await getReviewDispatchOutbox(input.dataRoot);
   await outbox.put({
     kind: 'review_dispatch',
@@ -216,13 +237,61 @@ async function persistPendingReviewDispatch(input: {
     targetRevision: input.targetRevision,
     expiresAt: input.expiresAt,
     triggeredBy: input.triggeredBy,
+    ...(approvalGeneration !== undefined ? { approvalGeneration } : {}),
+    ...(input.approvalResume ? { approvalResume: true } : {}),
+    ...(input.heldForStatus ? { heldForStatus: true } : {}),
   });
+}
+
+/**
+ * A parked review is a queued pass: the record turns `pending` now (#175).
+ * A failure here must not lose the parked dispatch; its replay queues again.
+ */
+async function queuePassForParked(input: {
+  productSlug: string;
+  externalId: string;
+  specialistId?: string;
+  prNumber?: number;
+  targetRevision?: string;
+  triggeredBy: string;
+  requestId?: string;
+}): Promise<number | undefined> {
+  const approvals = getReviewApprovalService();
+  const { specialistId, prNumber, targetRevision } = input;
+  if (!approvals || !isReviewSpecialist(specialistId)) return undefined;
+  if (prNumber === undefined || !targetRevision) return undefined;
+  try {
+    const product = (await getProductRegistry()).find((p) => p.product.slug === input.productSlug);
+    if (!product) return undefined;
+    const target = await resolveReviewTarget({
+      product,
+      externalId: input.externalId,
+      specialistId,
+      prNumber,
+      targetRevision,
+      github: approvals.github,
+    });
+    if (!target) return undefined;
+    return await queueParkedPass({
+      approvals,
+      target,
+      productSlug: input.productSlug,
+      externalId: input.externalId,
+      specialistId,
+      triggeredBy: input.triggeredBy,
+      requestId: input.requestId,
+    });
+  } catch (err) {
+    logErrorMetadata('dispatch queue parked review pass', err);
+    return undefined;
+  }
 }
 
 async function persistPendingExternalReview(input: {
   dataRoot: string;
   intent: DeferredExternalReviewIntent;
   triggeredBy: string;
+  approvalGeneration?: number;
 }): Promise<PendingExternalReviewIntent> {
   if (!input.intent.targetRevision) {
     throw new Error('Cannot persist pending external review without target revision');
@@ -241,6 +310,9 @@ async function persistPendingExternalReview(input: {
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + input.intent.maxDeferSec * 1000).toISOString(),
     triggeredBy: input.triggeredBy,
+    ...(input.approvalGeneration !== undefined
+      ? { approvalGeneration: input.approvalGeneration }
+      : {}),
   });
   return stored as PendingExternalReviewIntent;
 }
@@ -254,6 +326,7 @@ export async function persistReviewDispatchIntent(input: {
   targetRevision?: string;
   expiresAt?: string;
   triggeredBy: string;
+  requestId?: string;
 }): Promise<void> {
   await persistPendingReviewDispatch({
     dataRoot: dataRootFromEnv(),
@@ -371,7 +444,29 @@ let lastPendingExternalSweepAt = 0;
 
 export async function sweepExpiredPendingExternalReviews(): Promise<number> {
   const outbox = await getReviewDispatchOutbox(dataRootFromEnv());
-  return outbox.removeExpiredPendingExternalReviews();
+  return outbox.removeExpiredPendingExternalReviews(new Date(), closeExpiredExternalPass);
+}
+
+/** A deferred pass whose external wait expired ends as a reviewer timeout. */
+async function closeExpiredExternalPass(intent: ReviewDispatchIntent): Promise<void> {
+  const approvals = getReviewApprovalService();
+  if (!approvals || intent.kind !== 'pending_external_review') return;
+  if (intent.approvalGeneration === undefined || intent.prNumber === undefined) return;
+  try {
+    const pr = await prKeyForIntent(intent);
+    if (pr) await approvals.closePass(pr, intent.approvalGeneration, 'reviewer_timeout');
+  } catch (err) {
+    logErrorMetadata('dispatch expired external review pass', err);
+  }
+}
+
+async function prKeyForIntent(intent: ReviewDispatchIntent): Promise<PrKey | null> {
+  const product = (await getProductRegistry()).find((p) => p.product.slug === intent.productSlug);
+  if (!product || intent.prNumber === undefined) return null;
+  const specialistId = isReviewSpecialist(intent.specialistId)
+    ? intent.specialistId
+    : 'reviewer-fanout';
+  return { ...reviewRepo(product, specialistId), prNumber: intent.prNumber };
 }
 
 async function maybeSweepExpiredPendingExternalReviews(): Promise<void> {
@@ -591,7 +686,13 @@ async function isRevisionHeldByRunningJob(intent: PendingExternalReviewIntent): 
   try {
     const jobStore = await getJobStore();
     const running = await jobStore.getRunningJobForItem(intent.productSlug, intent.externalId);
-    return running?.targetRevision === intent.targetRevision;
+    if (running?.targetRevision === intent.targetRevision) return true;
+    // A pass that pushed waits on its new head, not on the one it was queued for.
+    const approvals = getReviewApprovalService();
+    if (!running || !approvals || intent.approvalGeneration === undefined) return false;
+    const pr = await prKeyForIntent(intent);
+    const record = pr ? await approvals.getApproval(pr) : null;
+    return record?.generation === intent.approvalGeneration && record.pass?.jobId === running.jobId;
   } catch (err) {
     logErrorMetadata('dispatch running job lookup', err);
     return false;
@@ -617,11 +718,17 @@ async function finalizePendingExternalReviewResume(
 
   if (Date.parse(intent.expiresAt) <= Date.now()) {
     await outbox.removeIfMatches(intent.productSlug, intent.externalId, pendingIntentMatch);
+    await closeExpiredExternalPass(intent);
     return { scheduled: false, reason: 'Pending external review expired' };
   }
 
   const specialistId = await inferPendingReviewSpecialist(intent);
+  const approval =
+    intent.approvalGeneration !== undefined
+      ? { approvalGeneration: intent.approvalGeneration, approvalResume: true }
+      : {};
   const outcome = await scheduleItemDispatch({
+    ...approval,
     productSlug: intent.productSlug,
     externalId: intent.externalId,
     specialistId,
@@ -643,7 +750,10 @@ async function finalizePendingExternalReviewResume(
     await outbox.removeIfMatches(intent.productSlug, intent.externalId, pendingIntentMatch);
     return outcome;
   }
-  if (outcome.reason === DRAFT_REVIEWER_NO_LONGER_APPLICABLE) {
+  if (
+    outcome.reason === DRAFT_REVIEWER_NO_LONGER_APPLICABLE ||
+    outcome.reason === REVIEW_PASS_SUPERSEDED
+  ) {
     await outbox.removeIfMatches(intent.productSlug, intent.externalId, pendingIntentMatch);
     return outcome;
   }
@@ -661,6 +771,7 @@ async function finalizePendingExternalReviewResume(
       prNumber: intent.prNumber,
       targetRevision: intent.targetRevision,
       triggeredBy: `${triggeredBy}:awaiting-draft-stage`,
+      ...approval,
     });
     await outbox.removeIfMatches(intent.productSlug, intent.externalId, pendingIntentMatch);
     return {
@@ -681,6 +792,7 @@ async function finalizePendingExternalReviewResume(
       prNumber: intent.prNumber,
       targetRevision: intent.targetRevision,
       triggeredBy: `${triggeredBy}:awaiting-job-exit`,
+      ...approval,
     });
     await outbox.removeIfMatches(intent.productSlug, intent.externalId, pendingIntentMatch);
     return {
@@ -704,6 +816,8 @@ async function replayPendingReviewDispatch(input: {
   const outbox = await getReviewDispatchOutbox(input.dataRoot);
   const intents = await outbox.listReviewDispatch(input.productSlug, input.externalId);
   for (const intent of intents) {
+    // Only the retry sweep replays these, once the status write succeeds.
+    if (intent.heldForStatus) continue;
     try {
       await replayOnePendingReviewDispatch({ ...input, githubToken, outbox, intent });
     } catch (err) {
@@ -723,6 +837,12 @@ async function replayOnePendingReviewDispatch(input: {
 }): Promise<void> {
   const { intent, outbox } = input;
   if ((intent.kind ?? 'review_dispatch') !== 'review_dispatch') return;
+  const approval = {
+    ...(intent.approvalGeneration !== undefined
+      ? { approvalGeneration: intent.approvalGeneration }
+      : {}),
+    ...(intent.approvalResume ? { approvalResume: true } : {}),
+  };
 
   const removeIntent = () =>
     outbox.removeIfMatches(intent.productSlug, intent.externalId, {
@@ -746,6 +866,7 @@ async function replayOnePendingReviewDispatch(input: {
       prNumber: intent.prNumber,
       targetRevision: updatedTargetRevision,
       triggeredBy: `outbox:${intent.triggeredBy}:awaiting-draft-stage`,
+      ...approval,
     });
   };
   const handleReplayOutcome = async (
@@ -755,7 +876,8 @@ async function replayOnePendingReviewDispatch(input: {
     if (
       outcome.scheduled ||
       outcome.reason === DUPLICATE_TARGET_REVISION ||
-      outcome.reason === DRAFT_REVIEWER_NO_LONGER_APPLICABLE
+      outcome.reason === DRAFT_REVIEWER_NO_LONGER_APPLICABLE ||
+      outcome.reason === REVIEW_PASS_SUPERSEDED
     ) {
       await removeIntent();
       return;
@@ -823,6 +945,7 @@ async function replayOnePendingReviewDispatch(input: {
           targetRevision,
           prNumber: intent.prNumber,
           triggeredBy: `outbox:${intent.triggeredBy}`,
+          ...approval,
         });
         await handleReplayOutcome(outcome, targetRevision);
         return;
@@ -835,6 +958,7 @@ async function replayOnePendingReviewDispatch(input: {
           targetRevision,
           prNumber: intent.prNumber,
           triggeredBy: `outbox:${intent.triggeredBy}`,
+          ...approval,
         });
         await handleReplayOutcome(outcome, targetRevision);
         return;
@@ -879,6 +1003,7 @@ async function replayOnePendingReviewDispatch(input: {
     targetRevision,
     prNumber: intent.prNumber,
     triggeredBy: `outbox:${intent.triggeredBy}`,
+    ...approval,
   });
   await handleReplayOutcome(outcome, targetRevision);
 }
@@ -977,6 +1102,245 @@ async function scheduleReviewAfterImplementerCompletion(input: {
   }
 }
 
+type ReviewPassRef = { pr: PrKey; generation: number };
+
+type ReviewPassContext = {
+  product: Product;
+  item: ItemState;
+  dataRoot: string;
+  specialistId: string | undefined;
+  githubToken: string | undefined;
+  approvalPass?: ReviewPassRef;
+};
+
+/** Parks a dispatch that continues `pass`, or queues a new one for its PR. */
+async function parkReviewPass(
+  ctx: ReviewPassContext,
+  pass: ReviewPassRef,
+  input: { triggeredBy: string; head?: string; held?: boolean },
+): Promise<void> {
+  const head = input.head ?? (await getReviewApprovalService()?.getApproval(pass.pr))?.headSha;
+  await persistPendingReviewDispatch({
+    dataRoot: ctx.dataRoot,
+    productSlug: ctx.item.productSlug,
+    externalId: ctx.item.externalId,
+    specialistId: ctx.specialistId,
+    prNumber: pass.pr.prNumber,
+    targetRevision: head,
+    triggeredBy: input.triggeredBy,
+    ...(input.held
+      ? { approvalGeneration: pass.generation, approvalResume: true, heldForStatus: true }
+      : {}),
+  });
+}
+
+/** A job whose pass may not start: superseded, or `pending` could not be written. */
+async function cancelUnstartedPass(
+  job: Job,
+  ctx: ReviewPassContext,
+  pass: ReviewPassRef,
+  outcome: 'superseded' | 'status_write_failed',
+): Promise<void> {
+  if (outcome === 'status_write_failed') {
+    await parkReviewPass(ctx, pass, { triggeredBy: 'approval:status-write-failed', held: true });
+  }
+  await (
+    await getJobStore()
+  ).updateJob(job.jobId, {
+    status: 'cancelled',
+    error: outcome,
+    finishedAt: new Date().toISOString(),
+  });
+  try {
+    await replayPendingReviewDispatch({
+      product: ctx.product,
+      productSlug: ctx.item.productSlug,
+      externalId: ctx.item.externalId,
+      dataRoot: ctx.dataRoot,
+      githubToken: ctx.githubToken,
+    });
+  } catch (err) {
+    logErrorMetadata('dispatch pending replay', err);
+  }
+}
+
+/** Hands the loop's verdict to the approval record. Never throws. */
+async function finishReviewPass(
+  ctx: ReviewPassContext,
+  approval: DispatchResult['approval'],
+): Promise<void> {
+  const approvals = getReviewApprovalService();
+  const pass = ctx.approvalPass;
+  if (!approvals || !pass) return;
+  try {
+    const outcome = await approvals.completePass(pass.pr, pass.generation, approval);
+    if (outcome.kind === 'held') {
+      await parkReviewPass(ctx, pass, { triggeredBy: 'approval:review-held', held: true });
+    } else if (outcome.kind === 'requeue') {
+      await parkReviewPass(ctx, pass, {
+        triggeredBy: 'approval:unreviewed-own-push',
+        head: outcome.head,
+      });
+    }
+  } catch (err) {
+    logErrorMetadata('dispatch review approval', err);
+  }
+}
+
+/**
+ * Abandons passes past their deadline, replays dispatches held by a failed
+ * status write, expires external waits and retries owed mirror writes (#175).
+ */
+export async function sweepReviewApprovals(): Promise<void> {
+  const approvals = getReviewApprovalService();
+  if (!approvals) return;
+  const dataRoot = dataRootFromEnv();
+  const jobStore = await getJobStore();
+  const now = Date.now();
+  const freed = new Map<string, { productSlug: string; externalId: string }>();
+  const free = (owner: { productSlug: string; externalId: string }) =>
+    freed.set(`${owner.productSlug}/${owner.externalId}`, owner);
+
+  for (const job of await jobStore.listRunningJobs()) {
+    if (!job.deadlineAt || Date.parse(job.deadlineAt) > now) continue;
+    if (await jobStore.abandonJob(job.jobId, 'abandoned: pass timeout')) free(job);
+  }
+  for (const record of await approvals.list()) {
+    const pass = record.pass;
+    if (!pass || pass.closed || !pass.deadlineAt || Date.parse(pass.deadlineAt) > now) continue;
+    await approvals.closePass(record, pass.generation, 'pass_timeout');
+    free(record);
+  }
+
+  await sweepExpiredPendingExternalReviews();
+
+  const outbox = await getReviewDispatchOutbox(dataRoot);
+  for (const intent of await outbox.list()) {
+    if (!intent.heldForStatus || intent.approvalGeneration === undefined) continue;
+    try {
+      const pr = await prKeyForIntent(intent);
+      if (!pr || !(await approvals.ensurePending(pr, intent.approvalGeneration))) continue;
+      await outbox.put({ ...intent, heldForStatus: undefined });
+      free(intent);
+    } catch (err) {
+      logErrorMetadata('approval sweep held dispatch', err);
+    }
+  }
+
+  const products = await getProductRegistry();
+  for (const { productSlug, externalId } of freed.values()) {
+    const product = products.find((p) => p.product.slug === productSlug);
+    if (!product) continue;
+    try {
+      await replayPendingReviewDispatchForItem({ product, productSlug, externalId });
+    } catch (err) {
+      logErrorMetadata('approval sweep replay', err);
+    }
+  }
+
+  await approvals.reconcileDirty();
+}
+
+/** Closes the passes of jobs the startup orphan sweep marked (#175). */
+export async function closeInterruptedReviewPasses(): Promise<void> {
+  const approvals = getReviewApprovalService();
+  if (!approvals) return;
+  const jobStore = await getJobStore();
+  for (const record of await approvals.list()) {
+    const pass = record.pass;
+    if (!pass || pass.closed || !pass.startedAt || !pass.jobId) continue;
+    const job = await jobStore.getJob(pass.jobId);
+    if (job?.error?.startsWith('orphaned:')) {
+      await approvals.closePass(record, pass.generation, 'pass_interrupted');
+    }
+  }
+}
+
+/**
+ * Creates the job for a dispatch and, for a review, queues or continues its
+ * approval pass. A refused duplicate queues nothing and leaves the record alone.
+ */
+export async function acceptDispatchJob(input: {
+  product: Product;
+  productSlug: string;
+  externalId: string;
+  specialistId: string;
+  targetRevision?: string;
+  prNumber?: number;
+  triggeredBy: string;
+  requestId?: string;
+  approvalGeneration?: number;
+  approvalResume?: boolean;
+}) {
+  const jobStore = await getJobStore();
+  const jobInput = {
+    productSlug: input.productSlug,
+    externalId: input.externalId,
+    specialistId: input.specialistId,
+    targetRevision: input.targetRevision,
+  };
+  const approvals = getReviewApprovalService();
+  const specialistId = input.specialistId;
+  let target: ReviewTarget | null = null;
+  if (approvals && isReviewSpecialist(specialistId)) {
+    target = await resolveReviewTarget({
+      product: input.product,
+      externalId: input.externalId,
+      specialistId,
+      prNumber: input.prNumber,
+      targetRevision: input.targetRevision,
+      github: approvals.github,
+    });
+  }
+  if (!approvals || !target || !isReviewSpecialist(specialistId)) {
+    const outcome = await jobStore.createJobIfNoRunning(jobInput);
+    return { outcome, target: null, approvalPass: undefined };
+  }
+
+  const continued =
+    input.approvalGeneration === undefined
+      ? null
+      : await continuablePass(approvals, target, input.approvalGeneration);
+  if (input.approvalResume && !continued) return { superseded: true as const };
+  const dedupeKey =
+    continued?.dedupeKey ??
+    reviewDedupeKey(
+      target.head,
+      (await approvals.getApproval(target.pr))?.lifecycle ?? 0,
+      reviewRequestKind(input.triggeredBy, input.requestId),
+    );
+  const outcome = await jobStore.createJobIfNoRunning({
+    ...jobInput,
+    targetRevision: target.head,
+    dedupeKey,
+  });
+  if (!('job' in outcome)) {
+    return { outcome, target, approvalPass: undefined };
+  }
+  let generation: number;
+  try {
+    generation = continued
+      ? input.approvalGeneration!
+      : await approvals.queuePass(target.pr, {
+          productSlug: input.productSlug,
+          externalId: input.externalId,
+          artifact: reviewArtifact(specialistId),
+          specialistId,
+          head: target.head,
+          dedupeKey,
+          jobId: outcome.job.jobId,
+        });
+  } catch (err) {
+    await jobStore.updateJob(outcome.job.jobId, {
+      status: 'error',
+      error: 'approval record could not be written',
+      finishedAt: new Date().toISOString(),
+    });
+    throw err;
+  }
+  return { outcome, target, approvalPass: { pr: target.pr, generation } };
+}
+
 /**
  * Runs a dispatch job asynchronously. Must never throw — a job must never stay
  * stuck in 'running' status.
@@ -991,11 +1355,30 @@ export async function runDispatchJob(
     specialistId: string | undefined;
     feedback: string | undefined;
     githubToken: string | undefined;
+    /** The approval generation this job runs (#175), for review specialists. */
+    approvalPass?: ReviewPassRef;
   },
 ): Promise<void> {
   const jobStore = await getJobStore();
   let usageRuntime: UsageRecordingRuntime | undefined;
+  const approvals = getReviewApprovalService();
+  const pass = approvals ? ctx.approvalPass : undefined;
   try {
+    if (approvals && pass) {
+      const timeoutSec = passTimeoutSec(ctx.product);
+      const started = await approvals.startPass(pass.pr, pass.generation, {
+        jobId: job.jobId,
+        timeoutSec,
+      });
+      if (started !== 'started') {
+        await cancelUnstartedPass(job, ctx, pass, started);
+        return;
+      }
+      await jobStore.updateJob(job.jobId, {
+        deadlineAt: new Date(Date.now() + timeoutSec * 1000).toISOString(),
+      });
+    }
+
     const baseRuntime = createRuntimeForProduct(ctx.product, ctx.item.externalId, ctx.workdir);
     // #151: record usage per session without touching any specialist. Jobs for
     // specialists with no usage stage run no sessions and are left unwrapped.
@@ -1071,6 +1454,13 @@ export async function runDispatchJob(
           return [...(latest.acceptedFindings ?? [])];
         },
         targetRevision: job.targetRevision,
+        ...(approvals && pass
+          ? {
+              onReviewHead: (sha: string) => approvals.onReviewHead(pass.pr, pass.generation, sha),
+              onBeforeOwnPush: (sha: string, before: string) =>
+                approvals.onBeforeOwnPush(pass.pr, pass.generation, sha, before),
+            }
+          : {}),
         // ADR-042 — lifetime review budget: seeded from the item and written
         // back per cycle so a manual re-dispatch cannot restart it at zero.
         reviewLoopLedger: freshItem.reviewLoopLedger,
@@ -1089,6 +1479,7 @@ export async function runDispatchJob(
           await persistPendingExternalReview({
             dataRoot: ctx.dataRoot,
             intent,
+            approvalGeneration: pass?.generation,
             triggeredBy: 'external-review:analysis-wait',
           });
         },
@@ -1117,6 +1508,7 @@ export async function runDispatchJob(
           const stored = await persistPendingExternalReview({
             dataRoot: ctx.dataRoot,
             intent,
+            approvalGeneration: pass?.generation,
             triggeredBy: 'external-review:analysis-pending',
           });
           // Readiness may have arrived before any intent existed (#135): replay it.
@@ -1132,6 +1524,7 @@ export async function runDispatchJob(
 
     // Let in-flight usage records land before the final status write.
     await usageRuntime?.flush();
+    await finishReviewPass(ctx, result.approval);
     const now = new Date().toISOString();
     await jobStore.updateJob(job.jobId, {
       status: result.status,
@@ -1167,6 +1560,7 @@ export async function runDispatchJob(
   } catch (err) {
     const now = new Date().toISOString();
     const message = err instanceof Error ? err.message : String(err);
+    await finishReviewPass(ctx, undefined);
     try {
       await usageRuntime?.flush();
       await jobStore.updateJob(job.jobId, {
@@ -1202,6 +1596,10 @@ export async function scheduleItemDispatch(input: {
   targetRevision?: string;
   prNumber?: number;
   triggeredBy: string;
+  /** Identifies one request, so its redelivery is not a second pass. */
+  requestId?: string;
+  approvalGeneration?: number;
+  approvalResume?: boolean;
 }): Promise<ScheduleItemDispatchResult> {
   if (!isSafeWorkdirSegment(input.externalId) || !isSafeWorkdirSegment(input.productSlug)) {
     console.info('[dispatch-scheduler] skip: unsafe path segment in dispatch request');
@@ -1274,6 +1672,9 @@ export async function scheduleItemDispatch(input: {
           prNumber: input.prNumber,
           targetRevision: input.targetRevision,
           triggeredBy: input.triggeredBy,
+          requestId: input.requestId,
+          approvalGeneration: input.approvalGeneration,
+          approvalResume: input.approvalResume,
         });
       } catch (err) {
         logErrorMetadata('dispatch-scheduler persist pending (no token)', err);
@@ -1285,13 +1686,40 @@ export async function scheduleItemDispatch(input: {
   const dataRoot = dataRootFromEnv();
   const workdir = join(dataRoot, 'worktrees', input.productSlug, input.externalId);
 
-  const jobStore = await getJobStore();
-  const outcome = await jobStore.createJobIfNoRunning({
-    productSlug: input.productSlug,
-    externalId: input.externalId,
-    specialistId: dispatchSpecialist,
-    targetRevision: input.targetRevision,
-  });
+  const park = (approval: { approvalGeneration?: number; targetRevision?: string }) =>
+    persistPendingReviewDispatch({
+      dataRoot,
+      productSlug: input.productSlug,
+      externalId: input.externalId,
+      specialistId: dispatchSpecialist,
+      prNumber: input.prNumber,
+      targetRevision: approval.targetRevision ?? input.targetRevision,
+      triggeredBy: input.triggeredBy,
+      requestId: input.requestId,
+      // A resume stays one; anything else queues a pass of its own.
+      ...(input.approvalResume
+        ? { approvalResume: true, approvalGeneration: input.approvalGeneration }
+        : {}),
+    });
+
+  let accepted: Awaited<ReturnType<typeof acceptDispatchJob>>;
+  try {
+    accepted = await acceptDispatchJob({
+      ...input,
+      product,
+      specialistId: dispatchSpecialist,
+    });
+  } catch (err) {
+    if (!getReviewApprovalService()) throw err;
+    // The PR could not be read or the record written: nothing may start yet.
+    logErrorMetadata('dispatch-scheduler accept', err);
+    if (input.targetRevision || input.prNumber !== undefined) await park({});
+    return { scheduled: false, reason: DISPATCH_UNAVAILABLE };
+  }
+  if ('superseded' in accepted) {
+    return { scheduled: false, reason: REVIEW_PASS_SUPERSEDED };
+  }
+  const { outcome, target, approvalPass } = accepted;
   if ('duplicate' in outcome) {
     console.info(
       `[dispatch-scheduler] dispatch skipped — target revision already scheduled (${outcome.existingJobId})`,
@@ -1303,15 +1731,7 @@ export async function scheduleItemDispatch(input: {
   }
   if ('conflict' in outcome) {
     if (input.targetRevision || input.prNumber !== undefined) {
-      await persistPendingReviewDispatch({
-        dataRoot,
-        productSlug: input.productSlug,
-        externalId: input.externalId,
-        specialistId: dispatchSpecialist,
-        prNumber: input.prNumber,
-        targetRevision: input.targetRevision,
-        triggeredBy: input.triggeredBy,
-      });
+      await park({ targetRevision: target?.head });
     }
     console.info(
       `[dispatch-scheduler] dispatch skipped — job already running (${outcome.runningJobId})`,
@@ -1334,6 +1754,7 @@ export async function scheduleItemDispatch(input: {
     specialistId: dispatchSpecialist,
     feedback: undefined,
     githubToken,
+    ...(approvalPass ? { approvalPass } : {}),
   }).catch((err) => {
     logErrorMetadata('dispatch-scheduler runDispatchJob', err);
   });

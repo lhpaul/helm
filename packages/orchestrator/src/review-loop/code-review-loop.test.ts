@@ -3670,7 +3670,7 @@ describe('approval verdict and own-head callbacks (#175)', () => {
     expect(result.approval?.verdict).toBe('missing_evidence');
   });
 
-  it('is not clean when the external blockers were only suppressed', async () => {
+  it('is clean when every external blocker was suppressed (#175 owner decision)', async () => {
     vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
       status: 'needs_fixes',
       blockers: [
@@ -3687,6 +3687,37 @@ describe('approval verdict and own-head callbacks (#175)', () => {
     const result = await run({ targetRevision: HEAD_A }, external);
 
     expect(result.status).toBe('done');
+    expect(result.approval).toEqual({ verdict: 'clean', reviewedSha: HEAD_A });
+  });
+
+  it('still needs evidence for the head when external blockers were suppressed', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
+      status: 'needs_fixes',
+      blockers: [
+        { id: 'x', severity: 'low', blocking: true, summary: 'flaky heartbeat timeout assertion' },
+      ],
+      advisories: [],
+    });
+    vi.mocked(fetchFalsePositivesCatalog).mockResolvedValue(
+      parseFalsePositivesCatalog(
+        '## Known pattern\n\n**Pattern:** flaky heartbeat timeout assertion\n',
+      ),
+    );
+
+    const result = await run({}, external);
+
+    expect(result.approval).toEqual({ verdict: 'missing_evidence', reviewedSha: HEAD_A });
+  });
+
+  it('keeps needs_fixes when the external result names no blocker', async () => {
+    vi.mocked(runExternalReviewIfConfigured).mockResolvedValue({
+      status: 'needs_fixes',
+      blockers: [],
+      advisories: [],
+    });
+
+    const result = await run({ targetRevision: HEAD_A }, external);
+
     expect(result.approval).toEqual({ verdict: 'needs_fixes', reviewedSha: HEAD_A });
   });
 

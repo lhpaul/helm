@@ -41,6 +41,10 @@ const IssueCommentWebhookSchema = z.object({
 // No .strict() — GitHub adds fields to pull_request objects without notice.
 const PullRequestWebhookSchema = z.object({
   action: z.string(),
+  /** `synchronize` only: the head before the push. */
+  before: z.string().optional(),
+  /** `labeled` only. */
+  label: z.object({ name: z.string() }).optional(),
   pull_request: z.object({
     id: z.number().int().positive().optional(),
     number: z.number().int().positive().optional(),
@@ -479,6 +483,23 @@ export function parseGitHubWebhook(
           headRepo: pr.head.repo?.name ?? null,
           prNumber: pr.number,
           headSha: pr.head.sha,
+          senderLogin: parsed.data.sender?.login ?? null,
+          ...(action === 'synchronize' && parsed.data.before ? { before: parsed.data.before } : {}),
+          timestamp,
+        };
+      }
+      const repository = parsed.data.repository;
+      if (action === 'labeled' && parsed.data.label && repository && pr.number !== undefined) {
+        return {
+          type: 'pull_request_labeled',
+          owner: repository.owner.login,
+          repo: repository.name,
+          prNumber: pr.number,
+          headRef: pr.head.ref,
+          headOwner: pr.head.repo?.owner.login ?? null,
+          headRepo: pr.head.repo?.name ?? null,
+          headSha: pr.head.sha,
+          label: parsed.data.label.name,
           senderLogin: parsed.data.sender?.login ?? null,
           timestamp,
         };

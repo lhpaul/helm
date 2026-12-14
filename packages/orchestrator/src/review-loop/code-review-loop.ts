@@ -1184,12 +1184,16 @@ export async function runCodeReviewLoop(
         acceptedFindings,
       );
       if (blockers.length === 0) {
-        // Suppression clears the gate, not the marker: approval needs the
-        // external reviewer itself to have returned `clean` (#175 plan).
+        // Every blocker suppressed (accepted finding or catalogued false
+        // positive) also unblocks approval (#175, owner decision 2026-12-14),
+        // under the same evidence rules as a clean result. A `needs_fixes` that
+        // names no blocker stays one.
         const approval =
-          fanout.status === 'error'
-            ? fanoutFailureApproval(fanout)
-            : approvalOf('needs_fixes', fanout.reviewedHead);
+          suppressed.length > 0
+            ? await resolveCleanApproval(params, { fanout, external: externalEvidence })
+            : fanout.status === 'error'
+              ? fanoutFailureApproval(fanout)
+              : approvalOf('needs_fixes', fanout.reviewedHead);
         if (suppressed.length > 0 || external.advisories.length > 0) {
           await postReviewLoopSummaryBestEffort(params, {
             cyclesCompleted: cycle,

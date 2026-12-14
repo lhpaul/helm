@@ -11,6 +11,11 @@ import {
   getIssueTrackerAdapter,
   getProductConfig,
 } from '../services/index.js';
+import {
+  installReviewApprovalService,
+  ReviewApprovalService,
+} from '../services/review-approval.js';
+import { fakeReviewGitHub, type FakeReviewGitHub } from '../test-support/fake-review-github.js';
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 
@@ -3808,6 +3813,206 @@ describe('POST /api/webhooks/github', () => {
       expect(res.status).toBe(500);
       expect(getGitHubAdapter).toHaveBeenCalled();
       expect(mockCreate).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Server-owned approval marker (#175) ────────────────────────────────────
+
+  describe('approval marker', () => {
+    const key = { owner: 'test-org', repo: 'test-repo', prNumber: 77 };
+    const LABEL = 'test-repo#77';
+    let dataRoot: string;
+    let github: FakeReviewGitHub;
+    let approvals: ReviewApprovalService;
+
+    beforeEach(() => {
+      dataRoot = join(tmpdir(), `helm-webhook-approval-${randomUUID()}`);
+      github = fakeReviewGitHub();
+      github.heads.set(77, 'sha-a');
+      approvals = new ReviewApprovalService({
+        dataRoot,
+        github: github.client,
+        sleep: async () => {},
+      });
+      installReviewApprovalService(approvals);
+      mockGet.mockResolvedValue({
+        externalId: 'LEA-192',
+        productSlug: 'test-app',
+        currentStage: 'code-review',
+        history: [],
+      });
+    });
+
+    afterEach(async () => {
+      installReviewApprovalService(null);
+      await approvals.whenIdle();
+      await rm(dataRoot, { recursive: true, force: true });
+    });
+
+    async function approve(): Promise<void> {
+      const generation = await approvals.queuePass(key, {
+        productSlug: 'test-app',
+        externalId: 'LEA-192',
+        artifact: 'impl',
+        specialistId: 'reviewer-fanout',
+        head: 'sha-a',
+        dedupeKey: 'sha-a#key',
+      });
+      await approvals.completePass(key, generation, { verdict: 'clean', reviewedSha: 'sha-a' });
+      await approvals.whenIdle();
+    }
+
+    function syncPayload(before: string, after: string, senderLogin?: string): string {
+      return JSON.stringify({
+        ...(JSON.parse(
+          mergedPrPayload('helm/impl/LEA-192', {
+            action: 'synchronize',
+            merged: false,
+            prNumber: 77,
+            headSha: after,
+            senderLogin,
+          }),
+        ) as object),
+        before,
+      });
+    }
+
+    function labeledPayload(sender: string, label = 'ready-for-human-review'): string {
+      return JSON.stringify({
+        ...(JSON.parse(
+          mergedPrPayload('helm/impl/LEA-192', {
+            action: 'labeled',
+            merged: false,
+            prNumber: 77,
+            headSha: 'sha-a',
+            senderLogin: sender,
+          }),
+        ) as object),
+        label: { name: label },
+      });
+    }
+
+    it.each([undefined, 'helm-bot'])(
+      'invalidates and schedules a foreign push from sender %s',
+      async (sender) => {
+        await approve();
+
+        const res = await post(syncPayload('sha-a', 'sha-b', sender), 'pull_request');
+        await approvals.whenIdle();
+
+        expect(res.status).toBe(200);
+        expect(await approvals.getApproval(key)).toMatchObject({
+          state: 'pending',
+          reason: 'new_head',
+          headSha: 'sha-b',
+        });
+        expect(github.statuses.get('sha-b')?.state).toBe('pending');
+        expect(github.labels.has(LABEL)).toBe(false);
+        expect(mockScheduleItemDispatch).toHaveBeenCalledWith(
+          expect.objectContaining({ specialistId: 'reviewer-fanout', targetRevision: 'sha-b' }),
+        );
+      },
+    );
+
+    it('creates the record for a known item and leaves it pending outside review', async () => {
+      mockGet.mockResolvedValue({
+        externalId: 'LEA-192',
+        productSlug: 'test-app',
+        currentStage: 'remediation',
+        history: [],
+      });
+
+      await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+
+      expect(await approvals.getApproval(key)).toMatchObject({
+        state: 'pending',
+        headSha: 'sha-b',
+      });
+      expect(mockScheduleItemDispatch).not.toHaveBeenCalled();
+    });
+
+    it("neither invalidates nor schedules for the pass's own push", async () => {
+      const generation = await approvals.queuePass(key, {
+        productSlug: 'test-app',
+        externalId: 'LEA-192',
+        artifact: 'impl',
+        specialistId: 'reviewer-fanout',
+        head: 'sha-a',
+        dedupeKey: 'sha-a#key',
+      });
+      await approvals.onBeforeOwnPush(key, generation, 'sha-b', 'sha-a');
+
+      await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+
+      expect(await approvals.getApproval(key)).toMatchObject({ lifecycle: 0, headSha: 'sha-b' });
+      expect(mockScheduleItemDispatch).not.toHaveBeenCalled();
+    });
+
+    it('schedules nothing for a redelivery', async () => {
+      await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+      mockScheduleItemDispatch.mockClear();
+
+      await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+
+      expect(mockScheduleItemDispatch).not.toHaveBeenCalled();
+      expect((await approvals.getApproval(key))?.lifecycle).toBe(1);
+    });
+
+    it('removes a foreign label and comments once', async () => {
+      github.labels.add(LABEL);
+
+      await post(labeledPayload('someone'), 'pull_request');
+      await post(labeledPayload('someone'), 'pull_request');
+      await approvals.whenIdle();
+
+      expect(github.labels.has(LABEL)).toBe(false);
+      expect(github.comments.size).toBe(1);
+    });
+
+    it("keeps Helm's label on a success record and removes it without one", async () => {
+      await approve();
+      await post(labeledPayload('helm-operator'), 'pull_request');
+      await approvals.whenIdle();
+      expect(github.labels.has(LABEL)).toBe(true);
+
+      await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+      await approvals.whenIdle();
+      github.labels.add(LABEL);
+      await post(labeledPayload('helm-operator'), 'pull_request');
+      await approvals.whenIdle();
+
+      expect(github.labels.has(LABEL)).toBe(false);
+      expect(
+        [...github.comments.keys()].filter((entry) => entry.includes('foreign-ready-label')),
+      ).toEqual([]);
+    });
+
+    it('ignores other labels, forks and PRs Helm does not handle', async () => {
+      await post(labeledPayload('someone', 'bug'), 'pull_request');
+      const fork = JSON.parse(labeledPayload('someone')) as {
+        pull_request: { head: { repo: { owner: { login: string } } } };
+      };
+      fork.pull_request.head.repo.owner.login = 'someone';
+      await post(JSON.stringify(fork), 'pull_request');
+      mockGet.mockResolvedValue(null);
+      await post(labeledPayload('someone'), 'pull_request');
+
+      expect(github.calls).toEqual([]);
+      expect(await approvals.getApproval(key)).toBeNull();
+    });
+
+    it('answers 503 when the label cannot be removed, and retries it', async () => {
+      await approve();
+      await post(syncPayload('sha-a', 'sha-b'), 'pull_request');
+      await approvals.whenIdle();
+      github.labels.add(LABEL);
+      github.fail('removeLabel', 1);
+
+      const res = await post(labeledPayload('someone'), 'pull_request');
+      await approvals.whenIdle();
+
+      expect(res.status).toBe(503);
+      expect(github.labels.has(LABEL)).toBe(false);
     });
   });
 });

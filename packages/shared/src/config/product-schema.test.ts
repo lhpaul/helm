@@ -600,6 +600,16 @@ describe('ProductSchema — review loop (ADR-036)', () => {
     expect(result.success).toBe(false);
   });
 
+  it('accepts a positive integer pass_timeout_sec and nothing else (#175)', () => {
+    const parsed = ProductSchema.safeParse(withReview({ loop: { pass_timeout_sec: 600 } }));
+    expect(parsed.success && parsed.data.review?.loop?.pass_timeout_sec).toBe(600);
+    for (const value of [0, -1, 1.5]) {
+      expect(
+        ProductSchema.safeParse(withReview({ loop: { pass_timeout_sec: value } })).success,
+      ).toBe(false);
+    }
+  });
+
   it('rejects non-positive no_progress_cycles', () => {
     const result = ProductSchema.safeParse(
       withReview({ loop: { stop_rule: { no_progress_cycles: 0 } } }),

@@ -226,7 +226,16 @@ async function persistPendingReviewDispatch(input: {
   approvalResume?: boolean;
   heldForStatus?: boolean;
 }): Promise<void> {
-  const approvalGeneration = input.approvalGeneration ?? (await queuePassForParked(input));
+  let approvalGeneration = input.approvalGeneration;
+  let queueFailure: { err: unknown } | undefined;
+  if (approvalGeneration === undefined) {
+    try {
+      approvalGeneration = await queuePassForParked(input);
+    } catch (err) {
+      // Park the dispatch first: its replay queues the pass again.
+      queueFailure = { err };
+    }
+  }
   const outbox = await getReviewDispatchOutbox(input.dataRoot);
   await outbox.put({
     kind: 'review_dispatch',
@@ -241,11 +250,13 @@ async function persistPendingReviewDispatch(input: {
     ...(input.approvalResume ? { approvalResume: true } : {}),
     ...(input.heldForStatus ? { heldForStatus: true } : {}),
   });
+  if (queueFailure) throw queueFailure.err;
 }
 
 /**
  * A parked review is a queued pass: the record turns `pending` now (#175).
- * A failure here must not lose the parked dispatch; its replay queues again.
+ * Throws when the record cannot be written: the request must not read as
+ * accepted while an earlier approval stands.
  */
 async function queuePassForParked(input: {
   productSlug: string;
@@ -260,31 +271,26 @@ async function queuePassForParked(input: {
   const { specialistId, prNumber, targetRevision } = input;
   if (!approvals || !isReviewSpecialist(specialistId)) return undefined;
   if (prNumber === undefined || !targetRevision) return undefined;
-  try {
-    const product = (await getProductRegistry()).find((p) => p.product.slug === input.productSlug);
-    if (!product) return undefined;
-    const target = await resolveReviewTarget({
-      product,
-      externalId: input.externalId,
-      specialistId,
-      prNumber,
-      targetRevision,
-      github: approvals.github,
-    });
-    if (!target) return undefined;
-    return await queueParkedPass({
-      approvals,
-      target,
-      productSlug: input.productSlug,
-      externalId: input.externalId,
-      specialistId,
-      triggeredBy: input.triggeredBy,
-      requestId: input.requestId,
-    });
-  } catch (err) {
-    logErrorMetadata('dispatch queue parked review pass', err);
-    return undefined;
-  }
+  const product = (await getProductRegistry()).find((p) => p.product.slug === input.productSlug);
+  if (!product) return undefined;
+  const target = await resolveReviewTarget({
+    product,
+    externalId: input.externalId,
+    specialistId,
+    prNumber,
+    targetRevision,
+    github: approvals.github,
+  });
+  if (!target) return undefined;
+  return await queueParkedPass({
+    approvals,
+    target,
+    productSlug: input.productSlug,
+    externalId: input.externalId,
+    specialistId,
+    triggeredBy: input.triggeredBy,
+    requestId: input.requestId,
+  });
 }
 
 async function persistPendingExternalReview(input: {

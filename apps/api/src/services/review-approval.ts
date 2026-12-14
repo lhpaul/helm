@@ -55,7 +55,7 @@ export type CompletePassOutcome =
   /** Helm's own push left an unreviewed head: queue a pass for it. */
   | { kind: 'requeue'; head: string };
 
-export type SynchronizeOutcome = 'own' | 'redelivery' | 'foreign';
+export type SynchronizeOutcome = 'own' | 'redelivery' | 'foreign' | 'stale';
 
 /** Reasons a pass is closed without a loop result. */
 export type ClosePassReason = 'pass_timeout' | 'pass_interrupted' | 'reviewer_timeout';
@@ -499,6 +499,13 @@ export class ReviewApprovalService {
     input: PassIdentity & { before: string; after: string; deliveryId?: string },
   ): Promise<SynchronizeOutcome> {
     const { before, after, deliveryId } = input;
+    // Deliveries can arrive out of order. An unreadable head invalidates anyway.
+    const live = await this.github
+      .getPullRequestHead(pr.owner, pr.repo, pr.prNumber)
+      .catch((err) => {
+        logFailure('head read for a push', err);
+        return null;
+      });
     const outcome = await this.store.update<SynchronizeOutcome>(pr, (existing) => {
       const record = existing ?? newRecord(normalizePrKey(pr)!, input, before, this.at());
       const redelivered =
@@ -532,15 +539,23 @@ export class ReviewApprovalService {
         return { record: this.touched(record), value: 'own' };
       }
 
+      // A head matching neither side means a later push replaced this one.
+      // `before` is not proof: the API may still lag behind this delivery.
+      const stale = live !== null && live !== after && live !== before;
+      if (stale && existing && record.headSha === live) {
+        record.updatedAt = this.at();
+        return { record, value: 'stale' };
+      }
+      const head = stale ? live : after;
       record.lifecycle += 1;
       record.lifecycleStart = { before, after };
-      record.headSha = after;
+      record.headSha = head;
       record.state = 'pending';
       record.reason = 'new_head';
       record.reviewedSha = null;
       record.autoRequeues = 0;
-      record.statusTarget = pendingTarget(after);
-      return { record: this.touched(record), value: 'foreign' };
+      record.statusTarget = pendingTarget(head);
+      return { record: this.touched(record), value: stale ? 'stale' : 'foreign' };
     });
     this.scheduleReconcile(pr);
     return outcome;

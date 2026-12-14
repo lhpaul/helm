@@ -321,6 +321,23 @@ describe('review dispatch and the approval record', () => {
     expect(await outbox()).toEqual([]);
   });
 
+  it('keeps the dispatch but rejects the request when the record cannot be written', async () => {
+    const input = {
+      productSlug: 'p',
+      externalId: 'LEA-1',
+      specialistId: 'reviewer-fanout',
+      prNumber: 7,
+      targetRevision: A,
+      triggeredBy: 'webhook:pr-decision-comment',
+    };
+    const write = vi.spyOn(approvals, 'queuePass').mockRejectedValueOnce(new Error('disk full'));
+
+    await expect(persistReviewDispatchIntent(input)).rejects.toThrow('disk full');
+
+    expect(await outbox()).toMatchObject([{ kind: 'review_dispatch', targetRevision: A }]);
+    write.mockRestore();
+  });
+
   it('keeps the generation of a deferred pass and closes it when the wait expires', async () => {
     loop(async ({ onExternalReviewDeferred }) => {
       await onExternalReviewDeferred!({

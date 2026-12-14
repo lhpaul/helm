@@ -305,7 +305,8 @@ describe('own pushes', () => {
     await expect(sync(A, B)).resolves.toBe('own');
 
     expect(await state()).toMatchObject({ state: 'success', reviewedSha: B });
-    expect(github.calls).toEqual([]);
+    // Only the live head is read: nothing is written.
+    expect(github.calls).toEqual(['head:7']);
     expect(github.labels.has(LABEL)).toBe(true);
   });
 
@@ -410,6 +411,41 @@ describe('redelivery', () => {
     await expect(sync(B, A, 'd3')).resolves.toBe('foreign');
     await expect(sync(A, B, 'd4')).resolves.toBe('foreign');
     expect((await state()).lifecycle).toBe(3);
+  });
+});
+
+describe('out-of-order pushes', () => {
+  it('ignores an older delivery that arrives after the newer one', async () => {
+    await approve();
+    github.heads.set(7, C);
+    await sync(B, C);
+    const generation = await start(C);
+    await service.completePass(pr, generation, clean(C));
+
+    await expect(sync(A, B)).resolves.toBe('stale');
+
+    expect(await state()).toMatchObject({ state: 'success', headSha: C, lifecycle: 1 });
+    expect(github.labels.has(LABEL)).toBe(true);
+  });
+
+  it('invalidates on the live head when the older delivery arrives first', async () => {
+    await approve();
+    github.heads.set(7, C);
+
+    await expect(sync(A, B)).resolves.toBe('stale');
+    expect(await state()).toMatchObject({ state: 'pending', headSha: C });
+    expect(github.labels.has(LABEL)).toBe(false);
+
+    await expect(sync(B, C)).resolves.toBe('foreign');
+    expect(await state()).toMatchObject({ state: 'pending', headSha: C });
+  });
+
+  it('still invalidates when the head cannot be read', async () => {
+    await approve();
+    github.fail('head', 1);
+
+    await expect(sync(A, B)).resolves.toBe('foreign');
+    expect(await state()).toMatchObject({ state: 'pending', headSha: B });
   });
 });
 

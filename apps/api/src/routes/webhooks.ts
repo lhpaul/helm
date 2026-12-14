@@ -470,7 +470,8 @@ webhooksRouter.post('/webhooks/github', async (c) => {
       );
       return c.json({ error: 'Temporary failure recording the new head' }, 503);
     }
-    if (lifecycle === 'own' || lifecycle === 'redelivery') {
+    // A stale delivery's head is gone; the push that replaced it brings its own.
+    if (lifecycle === 'own' || lifecycle === 'redelivery' || lifecycle === 'stale') {
       console.info(`[webhooks/github] PR sync needs no review — ${lifecycle} push`);
       return c.json({ processed: true });
     }

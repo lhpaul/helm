@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { getProductRegistry, getItemStore } from '../services/index.js';
+import { approvalsDir, ReviewApprovalStore } from '../services/review-approval-store.js';
 import { EXTERNAL_ID_REGEX } from '../services/types.js';
 import { publicProductResponse } from './product-response.js';
 
@@ -35,6 +37,24 @@ const ProductItemParamsSchema = z
       .refine((id) => id !== '.' && id !== '..', 'Invalid externalId format'),
   })
   .strict();
+
+/** Approval records of the item's PRs (#175), for the dashboard. */
+async function itemApprovals(productSlug: string, externalId: string) {
+  const envDataDir = process.env.HELM_DATA_DIR?.trim();
+  const store = new ReviewApprovalStore(approvalsDir(envDataDir || join(process.cwd(), 'data')));
+  return (await store.listForItem(productSlug, externalId)).map((record) => ({
+    owner: record.owner,
+    repo: record.repo,
+    prNumber: record.prNumber,
+    artifact: record.artifact,
+    state: record.state,
+    reason: record.reason,
+    headSha: record.headSha,
+    reviewedSha: record.reviewedSha,
+    generation: record.generation,
+    mirrorPending: record.mirror.dirty,
+  }));
+}
 
 // ── GET /api/products ─────────────────────────────────────────────────────────
 
@@ -90,7 +110,7 @@ productsRouter.get('/products/:slug/items/:externalId', async (c) => {
     if (!item || item.productSlug !== slug) {
       return c.json({ error: 'Item not found' }, 404);
     }
-    return c.json({ ...item });
+    return c.json({ ...item, approvals: await itemApprovals(slug, externalId) });
   } catch (err) {
     console.error(`[products] Failed to load item ${externalId} for ${slug}:`, err);
     return c.json({ error: 'Failed to load item' }, 500);

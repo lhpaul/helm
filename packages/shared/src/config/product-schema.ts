@@ -425,6 +425,11 @@ export const ProductSchema = z
              * dispatches (ADR-042). Omitted → derived as `max_cycles * 3`.
              */
             max_cycles_cumulative: z.number().int().positive().optional(),
+            /**
+             * A review pass older than this is abandoned (#175). Omitted →
+             * 10800 (3 hours).
+             */
+            pass_timeout_sec: z.number().int().positive().optional(),
             adjudication: z
               .object({
                 enabled: z.boolean().default(true),

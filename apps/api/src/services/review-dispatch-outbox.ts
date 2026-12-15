@@ -18,6 +18,14 @@ export type ReviewDispatchIntent = {
   expiresAt?: string;
   triggeredBy: string;
   updatedAt: string;
+  /** Approval generation this dispatch continues (#175). */
+  approvalGeneration?: number;
+  /** Continue that generation or drop the intent; never queue a new one. */
+  approvalResume?: boolean;
+  /** Waiting for the `pending` status write; only the retry sweep replays it. */
+  heldForStatus?: boolean;
+  /** Delivery-level request id, so its replay dedupes like the original (#175). */
+  requestId?: string;
 };
 
 export type PendingExternalReviewIntent = ReviewDispatchIntent & {
@@ -263,7 +271,10 @@ export class ReviewDispatchOutbox {
     );
   }
 
-  async removeExpiredPendingExternalReviews(now = new Date()): Promise<number> {
+  async removeExpiredPendingExternalReviews(
+    now = new Date(),
+    onRemoved?: (intent: ReviewDispatchIntent) => Promise<void>,
+  ): Promise<number> {
     const nowMs = now.getTime();
     const intents = await this.list();
     let removed = 0;
@@ -278,7 +289,9 @@ export class ReviewDispatchOutbox {
         reason: intent.reason,
         prNumber: intent.prNumber,
       });
-      if (didRemove) removed += 1;
+      if (!didRemove) continue;
+      removed += 1;
+      await onRemoved?.(intent);
     }
     return removed;
   }

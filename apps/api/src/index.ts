@@ -1,6 +1,7 @@
 import { createBunWebSocket } from 'hono/bun';
 import { apiAuthMiddleware, app } from './app.js';
 import { getJobStore } from './services/index.js';
+import { startReviewApprovals } from './services/review-approval-startup.js';
 import { buildListenConfig, formatListenUrl } from './server-config.js';
 
 const { upgradeWebSocket, websocket } = createBunWebSocket();
@@ -26,7 +27,7 @@ console.log(`API running at ${formatListenUrl(listen)}`);
 
 // Reconcile orphaned jobs on startup (fire and forget).
 // Any job that was 'running' when the server last shut down is marked 'error'.
-void getJobStore()
+const orphansReconciled = getJobStore()
   .then((store) => store.reconcileOrphanedJobs())
   .then((count) => {
     if (count > 0) {
@@ -36,6 +37,9 @@ void getJobStore()
   .catch((err) => {
     console.error('[startup] Failed to reconcile orphaned jobs:', err);
   });
+
+// Server-owned review approval marker (#175): records, mirrors and retry sweep.
+startReviewApprovals({ orphansReconciled });
 
 export default {
   hostname: listen.hostname,

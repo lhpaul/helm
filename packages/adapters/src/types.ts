@@ -83,6 +83,21 @@ export type NormalizedEvent =
       headSha?: string;
       /** GitHub `sender.login` when present — used to ignore orchestrator bot pushes. */
       senderLogin: string | null;
+      /** Head before the push; only real `synchronize` events carry it. */
+      before?: string;
+      timestamp: string;
+    }
+  | {
+      type: 'pull_request_labeled';
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headRef: string;
+      headOwner: string | null;
+      headRepo: string | null;
+      headSha?: string;
+      label: string;
+      senderLogin: string | null;
       timestamp: string;
     }
   | {

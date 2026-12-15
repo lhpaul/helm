@@ -27,6 +27,13 @@ export type Job = {
   usage?: UsageRecord[];
   /** Number of sessions whose usage record could not be persisted (best effort). */
   usageCaptureFailures?: number;
+  /** Duplicate key when it is not the bare `targetRevision` (#175). */
+  dedupeKey?: string;
+  /** Review passes only: past this the sweep abandons the job (#175). */
+  deadlineAt?: string;
+  /** Counts as finished for scheduling; a late completion keeps this status. */
+  abandoned?: boolean;
+  lateResult?: { status: Job['status']; finishedAt?: string; error?: string };
 };
 
 /**
@@ -85,6 +92,7 @@ export class JobStore {
     externalId: string;
     specialistId: string;
     targetRevision?: string;
+    dedupeKey?: string;
   }): Promise<Job> {
     const jobId = randomUUID();
     const now = new Date().toISOString();
@@ -97,6 +105,7 @@ export class JobStore {
       usage: [],
       usageCaptureFailures: 0,
       ...(input.targetRevision ? { targetRevision: input.targetRevision } : {}),
+      ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
       startedAt: now,
     };
     await mkdir(this.jobsDir, { recursive: true });
@@ -120,6 +129,8 @@ export class JobStore {
     externalId: string;
     specialistId: string;
     targetRevision?: string;
+    /** Defaults to `targetRevision`. */
+    dedupeKey?: string;
   }): Promise<
     | { job: Job }
     | { duplicate: true; existingJobId: string }
@@ -143,17 +154,18 @@ export class JobStore {
     this._inflightKeys.add(lockKey);
     try {
       const jobs = await this.listJobsForItem(input.productSlug, input.externalId);
-      if (input.targetRevision) {
+      const dedupeKey = input.dedupeKey ?? input.targetRevision;
+      if (dedupeKey) {
         // Permanent dedupe only for in-flight or successfully completed work.
         // error/cancelled revisions must remain retryable after transient failures.
         const duplicate = jobs.find(
           (j) =>
-            j.targetRevision === input.targetRevision &&
+            (j.dedupeKey ?? j.targetRevision) === dedupeKey &&
             (j.status === 'running' || j.status === 'done'),
         );
         if (duplicate) return { duplicate: true, existingJobId: duplicate.jobId };
       }
-      const running = jobs.find((j) => j.status === 'running');
+      const running = jobs.find((j) => j.status === 'running' && !j.abandoned);
       if (running) {
         return {
           conflict: true,
@@ -188,7 +200,18 @@ export class JobStore {
       if (existing === null) {
         throw new Error(`Job not found: "${jobId}"`);
       }
-      const updated: Job = { ...existing, ...updates };
+      // An abandoned job's late completion is recorded, never applied.
+      const updated: Job =
+        existing.abandoned && updates.status !== undefined
+          ? {
+              ...existing,
+              lateResult: {
+                status: updates.status,
+                finishedAt: updates.finishedAt,
+                error: updates.error,
+              },
+            }
+          : { ...existing, ...updates };
       await writeJsonAtomic(path, updated);
       return { ...updated };
     });
@@ -282,6 +305,28 @@ export class JobStore {
   async getRunningJobForItem(productSlug: string, externalId: string): Promise<Job | null> {
     const jobs = await this.listJobsForItem(productSlug, externalId);
     return jobs.find((j) => j.status === 'running') ?? null;
+  }
+
+  /** Every job still marked running, across products. */
+  async listRunningJobs(): Promise<Job[]> {
+    return (await this.readAllJobs()).filter((j) => j.status === 'running');
+  }
+
+  /** Marks a job past its deadline as finished for scheduling (#175). */
+  async abandonJob(jobId: string, reason: string): Promise<boolean> {
+    const path = this.jobPath(jobId);
+    return this.enqueue(jobId, async () => {
+      const existing = await readJson<Job>(path);
+      if (existing === null || existing.status !== 'running') return false;
+      await writeJsonAtomic(path, {
+        ...existing,
+        status: 'error',
+        error: reason,
+        abandoned: true,
+        finishedAt: new Date().toISOString(),
+      });
+      return true;
+    });
   }
 
   /**

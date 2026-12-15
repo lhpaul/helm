@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Server-owned review approval marker (#175, part 2 of 3).** The API keeps one approval record
+  per pull request under `HELM_DATA_DIR/review-approvals/` and mirrors it to GitHub: the
+  `helm/review` commit status, the `ready-for-human-review` label (applied only by Helm, removed
+  when another account adds it) and an `**Approval:**` line in the review summary comment. Every
+  review request queues a new generation; new pushes, pass deadlines (`review.loop.pass_timeout_sec`,
+  default 10800 seconds), restarts and expired external-review waits end pending or failed, never
+  approved. New endpoint `GET /api/approvals/:owner/:repo/:number`; item views list `approvals`.
+  The GitHub token needs permission to write commit statuses.
 - **Review verdict for the server-owned approval marker (#175, part 1 of 3).**
   The review loop result now carries `approval` (verdict and reviewed head) and
   accepts optional `onReviewHead` / `onBeforeOwnPush` callbacks. Nothing reads
@@ -20,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Approval is stricter than the loop's job status: only a clean verdict on the current PR head
+  passes. An external reviewer whose blockers are all suppressed (accepted or known false positive)
+  counts as clean. A head left unreviewed by the code-reviewer's last mechanical push gets a new
+  pass (#175).
 - The review-loop summary comment now gives a review verdict for the reviewed
   commit instead of `Result: clean`, and says that it does not grant approval.
 

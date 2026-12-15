@@ -36,6 +36,9 @@ import {
   NO_MATCHING_PENDING_EXTERNAL_REVIEW,
   DRAFT_REVIEWER_NO_LONGER_APPLICABLE,
 } from '../services/dispatch-scheduler.js';
+import { READY_LABEL } from '../services/github-review.js';
+import { getReviewApprovalService, type SynchronizeOutcome } from '../services/review-approval.js';
+import { normalizePrKey } from '../services/review-approval-store.js';
 import { ItemAlreadyExistsError, ItemNotFoundError } from '../services/errors.js';
 import {
   authorHasWriteAccess,
@@ -152,6 +155,10 @@ webhooksRouter.post('/webhooks/github', async (c) => {
 
   // e. Parse into a NormalizedEvent.
   const eventType = c.req.header('x-github-event') ?? '';
+  const deliveryId = c.req.header('x-github-delivery')?.trim() || undefined;
+  // One delivery is one request: its redelivery must not queue a second pass.
+  const request =
+    deliveryId && getReviewApprovalService() ? { requestId: `decision:${deliveryId}` } : {};
   let event: NormalizedEvent;
   try {
     if (
@@ -303,7 +310,7 @@ webhooksRouter.post('/webhooks/github', async (c) => {
     const decision = parseHumanProductDecisionComment(event.body);
     const acceptedFinding = decision ? null : parseAcceptFindingComment(event.body);
     if (acceptedFinding) {
-      return handleAcceptFindingComment(c, event, acceptedFinding);
+      return handleAcceptFindingComment(c, event, acceptedFinding, request);
     }
     if (!decision) {
       console.info('[webhooks/github] PR comment ignored — no structured Helm decision');
@@ -415,9 +422,11 @@ webhooksRouter.post('/webhooks/github', async (c) => {
           targetRevision: pr.headSha,
           prNumber: pr.number,
           triggeredBy: 'webhook:pr-decision-comment',
+          ...request,
         });
         if (!outcome.scheduled && outcome.reason !== DUPLICATE_TARGET_REVISION) {
           await persistReviewDispatchIntent({
+            ...request,
             productSlug: config.product.slug,
             externalId: parsed.externalId,
             specialistId: 'reviewer-fanout',
@@ -438,10 +447,56 @@ webhooksRouter.post('/webhooks/github', async (c) => {
         return c.json({ error: 'Temporary failure processing PR decision' }, 503);
       }
     }
+  } else if (event.type === 'pull_request_labeled') {
+    try {
+      await handleReadyLabel(event);
+    } catch (err) {
+      console.error(
+        '[webhooks/github] Failed to process a ready label:',
+        err instanceof Error ? err.message : String(err),
+      );
+      return c.json({ error: 'Temporary failure processing label' }, 503);
+    }
   } else if (event.type === 'pull_request_synchronized') {
     const parsed = parseArtifactBranch(event.headRef);
+    // The approval record is invalidated before anything is scheduled (#175).
+    let lifecycle: SynchronizeOutcome | undefined;
+    try {
+      lifecycle = await applySynchronizeToApproval(event, deliveryId);
+    } catch (err) {
+      console.error(
+        '[webhooks/github] Failed to record a new head:',
+        err instanceof Error ? err.message : String(err),
+      );
+      return c.json({ error: 'Temporary failure recording the new head' }, 503);
+    }
+    if (lifecycle === 'unreviewed' && parsed) {
+      try {
+        await queueUnreviewedHead(event, parsed);
+      } catch (err) {
+        console.error(
+          '[webhooks/github] Failed to queue an unreviewed head:',
+          err instanceof Error ? err.message : String(err),
+        );
+        return c.json({ error: 'Temporary failure queuing the new head' }, 503);
+      }
+      return c.json({ processed: true });
+    }
+    // A stale delivery's head is gone; the push that replaced it brings its own.
+    if (lifecycle === 'own' || lifecycle === 'redelivery' || lifecycle === 'stale') {
+      console.info(`[webhooks/github] PR sync needs no review — ${lifecycle} push`);
+      return c.json({ processed: true });
+    }
+    // For a PR with a record, own pushes were matched above: the sender no
+    // longer decides whether a new head is reviewed.
+    const newHead = lifecycle === 'foreign' || lifecycle === 'unqueued';
+    const ignoredSender = !newHead && isOrchestratorSender(event.senderLogin);
+    // The record already counts this delivery: a head left without a pass needs
+    // the redelivery.
+    const retryLater = () =>
+      c.json({ error: 'Temporary failure queuing the review of the new head' }, 503);
     if (parsed?.kind === 'impl') {
-      if (isOrchestratorSender(event.senderLogin)) {
+      if (ignoredSender) {
         console.info(
           `[webhooks/github] impl PR sync ignored — orchestrator sender '${event.senderLogin}'`,
         );
@@ -484,10 +539,11 @@ webhooksRouter.post('/webhooks/github', async (c) => {
             '[webhooks/github] Failed to schedule impl PR sync dispatch:',
             err instanceof Error ? err.message : String(err),
           );
+          if (newHead) return retryLater();
         }
       }
     } else if (parsed?.kind === 'spec' || parsed?.kind === 'plan') {
-      if (isOrchestratorSender(event.senderLogin)) {
+      if (ignoredSender) {
         console.info(
           `[webhooks/github] ${parsed.kind} PR sync ignored — orchestrator sender '${event.senderLogin}'`,
         );
@@ -584,6 +640,7 @@ webhooksRouter.post('/webhooks/github', async (c) => {
             '[webhooks/github] Failed to schedule draft PR sync dispatch:',
             err instanceof Error ? err.message : String(err),
           );
+          if (newHead) return retryLater();
         }
       }
     }
@@ -894,6 +951,109 @@ webhooksRouter.post('/webhooks/github', async (c) => {
  * because Linear disables endpoints that do not ACK with HTTP 200 within 5s —
  * `replayPendingReviewDispatchForItem` may call GitHub and easily exceed that.
  */
+type ArtifactPrEvent = {
+  owner: string | null;
+  repo: string | null;
+  headOwner: string | null;
+  headRepo: string | null;
+  headRef: string;
+  prNumber?: number;
+};
+
+/**
+ * The PR behind a `helm/impl|spec|plan/*` event, when Helm's review loop handles
+ * it: it already has a record, or its branch names a known item (#175).
+ */
+async function approvalPullRequest(event: ArtifactPrEvent) {
+  const approvals = getReviewApprovalService();
+  if (!approvals || !event.owner || !event.repo || event.prNumber === undefined) return null;
+  const key = normalizePrKey({ owner: event.owner, repo: event.repo, prNumber: event.prNumber });
+  if (!key) return null;
+  // A record is proof enough: whatever product it belongs to, its marker must
+  // follow the PR.
+  const record = await approvals.getApproval(key);
+  if (record) return { approvals, key, identity: record };
+  const parsed = parseArtifactBranch(event.headRef);
+  if (!parsed) return null;
+
+  const config = await getProductConfig();
+  const repoUrl = parsed.kind === 'impl' ? config.code_repos[0]?.url : config.knowledge_repo.url;
+  if (!repoUrl) return null;
+  const repo = parseGitHubRepoUrl(repoUrl);
+  const same = (a: string | null, b: string) => a?.toLowerCase() === b.toLowerCase();
+  // A fork can name a branch anything; only the product's own repo counts.
+  if (
+    !same(event.owner, repo.owner) ||
+    !same(event.repo, repo.repo) ||
+    !same(event.headOwner, repo.owner) ||
+    !same(event.headRepo, repo.repo)
+  ) {
+    return null;
+  }
+  if (parsed.kind !== 'impl' && config.review?.early_loop?.enabled !== true) return null;
+  const itemStore = await getItemStore(config.product.slug);
+  const item = await itemStore.get(parsed.externalId);
+  if (item?.productSlug !== config.product.slug) return null;
+  return {
+    approvals,
+    key,
+    identity: {
+      productSlug: config.product.slug,
+      externalId: parsed.externalId,
+      artifact: parsed.kind,
+    },
+  };
+}
+
+/** `undefined` when the PR has no approval lifecycle to update. */
+async function applySynchronizeToApproval(
+  event: Extract<NormalizedEvent, { type: 'pull_request_synchronized' }>,
+  deliveryId: string | undefined,
+): Promise<SynchronizeOutcome | undefined> {
+  if (!event.before || !event.headSha) return undefined;
+  const handled = await approvalPullRequest(event);
+  if (!handled) return undefined;
+  const { productSlug, externalId, artifact } = handled.identity;
+  return handled.approvals.onSynchronize(handled.key, {
+    productSlug,
+    externalId,
+    artifact,
+    before: event.before,
+    after: event.headSha,
+    deliveryId,
+  });
+}
+
+/** Reviews the head Helm's own push left unapproved, whatever the item's stage. */
+async function queueUnreviewedHead(
+  event: Extract<NormalizedEvent, { type: 'pull_request_synchronized' }>,
+  branch: { kind: ReviewReadinessArtifactKind; externalId: string },
+): Promise<void> {
+  const config = await getProductConfig();
+  const request = {
+    productSlug: config.product.slug,
+    externalId: branch.externalId,
+    specialistId: specialistForReviewReadiness(branch.kind),
+    targetRevision: event.headSha,
+    prNumber: event.prNumber,
+    triggeredBy: `webhook:${branch.kind}-pr-sync`,
+  };
+  const outcome = await scheduleItemDispatch(request);
+  if (!outcome.scheduled && outcome.reason !== DUPLICATE_TARGET_REVISION) {
+    await persistReviewDispatchIntent(request);
+  }
+}
+
+/** Only Helm applies `ready-for-human-review` (#175, D2). */
+async function handleReadyLabel(
+  event: Extract<NormalizedEvent, { type: 'pull_request_labeled' }>,
+): Promise<void> {
+  if (event.label !== READY_LABEL) return;
+  const handled = await approvalPullRequest(event);
+  if (!handled) return;
+  await handled.approvals.onReadyLabeled(handled.key, event.senderLogin);
+}
+
 /**
  * Operator accept-finding comment (ADR-043 §4).
  *
@@ -909,6 +1069,7 @@ async function handleAcceptFindingComment(
   c: Context,
   event: Extract<NormalizedEvent, { type: 'pull_request_comment_created' }>,
   acceptedFinding: ParsedAcceptedFinding,
+  request: { requestId?: string },
 ) {
   const severity = acceptedFinding.severity;
   if (!isAcceptableSeverity(severity)) {
@@ -1016,9 +1177,11 @@ async function handleAcceptFindingComment(
       targetRevision: pr.headSha,
       prNumber: pr.number,
       triggeredBy: 'webhook:pr-accept-finding-comment',
+      ...request,
     });
     if (!outcome.scheduled && outcome.reason !== DUPLICATE_TARGET_REVISION) {
       await persistReviewDispatchIntent({
+        ...request,
         productSlug: config.product.slug,
         externalId: parsed.externalId,
         specialistId: 'reviewer-fanout',

@@ -902,6 +902,68 @@ describe('parseGitHubWebhook', () => {
     });
   });
 
+  describe('approval marker variants (#175)', () => {
+    const pullRequest = {
+      id: 1,
+      number: 5,
+      merged: false,
+      head: {
+        ref: 'helm/impl/LEA-1',
+        sha: 'after-sha',
+        repo: { name: 'repo', owner: { login: 'owner' } },
+      },
+    };
+    const repository = { name: 'repo', owner: { login: 'owner' } };
+
+    it('carries the payload `before` SHA on synchronize', () => {
+      const result = parseGitHubWebhook(
+        ctx('pull_request', {
+          action: 'synchronize',
+          before: 'before-sha',
+          pull_request: pullRequest,
+          repository,
+        }),
+      );
+
+      expect(result).toMatchObject({
+        type: 'pull_request_synchronized',
+        before: 'before-sha',
+        headSha: 'after-sha',
+      });
+    });
+
+    it('parses a labeled pull request', () => {
+      const result = parseGitHubWebhook(
+        ctx('pull_request', {
+          action: 'labeled',
+          label: { name: 'ready-for-human-review' },
+          pull_request: pullRequest,
+          repository,
+          sender: { login: 'someone' },
+        }),
+      );
+
+      expect(result).toMatchObject({
+        type: 'pull_request_labeled',
+        owner: 'owner',
+        repo: 'repo',
+        prNumber: 5,
+        headRef: 'helm/impl/LEA-1',
+        headSha: 'after-sha',
+        label: 'ready-for-human-review',
+        senderLogin: 'someone',
+      });
+    });
+
+    it('drops a labeled event without a label', () => {
+      const result = parseGitHubWebhook(
+        ctx('pull_request', { action: 'labeled', pull_request: pullRequest, repository }),
+      );
+
+      expect(result.type).toBe('unknown');
+    });
+  });
+
   describe('unknown / malformed inputs', () => {
     it('unknown event type → unknown', () => {
       expect(parseGitHubWebhook(ctx('push', {}))).toMatchObject({ type: 'unknown' });

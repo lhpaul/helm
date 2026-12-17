@@ -208,6 +208,54 @@ How to read it:
   `external-review: not measured` instead of a number. Human wait time is not
   measured.
 
+## Review approval record
+
+Helm keeps one approval record per PR it reviews, in
+`$HELM_DATA_DIR/review-approvals/<owner>/<repo>/<number>.json` (#175). The record
+decides whether a PR is approved; the `helm/review` status and the
+`ready-for-human-review` label are copies (see
+[review-labels.md](review-labels.md)).
+
+```bash
+curl -H "Authorization: Bearer $HELM_API_TOKEN" \
+  http://127.0.0.1:3001/api/approvals/<owner>/<repo>/<number>
+```
+
+```json
+{
+  "state": "success",
+  "reason": null,
+  "headSha": "<full SHA>",
+  "reviewedSha": "<full SHA>",
+  "generation": 3,
+  "updatedAt": "2026-12-17T12:00:00.000Z"
+}
+```
+
+- `state` is `pending`, `success` or `failure`. `reason` names the failure, or
+  why the record is pending.
+- The PR is approved only when `state` is `success` and `reviewedSha` equals its
+  current head (`gh pr view <number> --json headRefOid`).
+- `404` means there is no record, so the PR is not approved. An invalid owner,
+  repo or number returns `400`, and a missing or wrong operator token `401`.
+
+`GET /api/products/<slug>/items/<externalId>` lists the records of the item's PRs
+in `approvals`. There, `mirrorPending: true` means a GitHub write is still owed.
+The dashboard's item view shows the same data under "Review approval".
+
+### GitHub token permission
+
+`GITHUB_TOKEN` must be able to write on every code repository and on the
+knowledge repository:
+
+| Token type   | Permission                                                           |
+| ------------ | -------------------------------------------------------------------- |
+| Classic      | `repo`                                                               |
+| Fine-grained | "Commit statuses: write", "Pull requests: write" and "Issues: write" |
+
+Commit statuses are new with #175. Without that permission Helm cannot write
+`pending`, so review passes are held and do not start.
+
 ## Recover A Missed Artifact PR Merge
 
 Helm normally advances an item when GitHub delivers a merged pull request webhook

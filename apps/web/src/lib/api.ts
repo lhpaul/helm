@@ -27,6 +27,24 @@ export type ItemState = {
   updatedAt: string;
 };
 
+/** Approval record of one of the item's PRs (#175). Only the item view lists them. */
+export type ItemApproval = {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  artifact: 'impl' | 'spec' | 'plan' | 'review';
+  state: 'pending' | 'success' | 'failure';
+  /** Failure reason code, or why the record is pending. */
+  reason: string | null;
+  headSha: string;
+  reviewedSha: string | null;
+  generation: number;
+  /** A GitHub mirror write (status, label or comment line) is still owed. */
+  mirrorPending: boolean;
+};
+
+export type ItemDetailState = ItemState & { approvals: ItemApproval[] };
+
 export type { Product };
 
 // ── Error types ───────────────────────────────────────────────────────────────
@@ -79,8 +97,8 @@ export const api = {
   listItemsForProduct: (slug: string): Promise<ApiResult<ItemState[]>> =>
     fetchJson<ItemState[]>(`/api/products/${encodeURIComponent(slug)}/items`),
 
-  getItemForProduct: (slug: string, externalId: string): Promise<ApiResult<ItemState>> =>
-    fetchJson<ItemState>(
+  getItemForProduct: (slug: string, externalId: string): Promise<ApiResult<ItemDetailState>> =>
+    fetchJson<ItemDetailState>(
       `/api/products/${encodeURIComponent(slug)}/items/${encodeURIComponent(externalId)}`,
     ),
 

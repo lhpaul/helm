@@ -140,7 +140,7 @@ Para reducir round-trips humanos en cada bloque de sesión, Claude Code tiene au
 - Ejecutar el reviewer local después de cada push y verificar evidencia del head actual (ver "Reviewer loop básico" abajo).
 - Mergear el PR con `gh pr merge N --merge --delete-branch` después de:
   1. Confirmar que tests, build y lint están verdes localmente.
-  2. Confirmar `RESULT=clean` del reviewer local con evidencia del head actual y cero blockers.
+  2. Confirmar que el registro de aprobación de Helm aprueba el head que se va a mergear (ver "Registro de aprobación" abajo). `RESULT=clean` del reviewer local ya no cumple esta condición.
   3. Pull del develop y switch a develop después del merge.
 
 ### Claude Code DEBE parar y pedir input humano si:
@@ -158,9 +158,14 @@ Para reducir round-trips humanos en cada bloque de sesión, Claude Code tiene au
 
 El agente Helm Dev (sesiones `devsession` del proyecto `helm`, desde su clon aparte, no desde el checkout que sirve Helm AF) tiene autorización permanente de LH para mergear sus propios PRs a `develop` con `gh pr merge N --merge --delete-branch` cuando el riesgo es **low o medium** y se cumplen las condiciones de merge de arriba más CI verde.
 
+La condición 2 es el registro de aprobación de Helm para el head que se mergea; un `RESULT=clean` observado por el agente no la reemplaza. Mergear fijando ese head: `gh pr merge N --merge --delete-branch --match-head-commit <reviewedSha>`.
+
+Hasta que se publique #174, el review loop de Helm no maneja los PRs `feature/*` y `fix/*` que abre Helm Dev, así que no tienen registro y la condición 2 no se puede cumplir: **cada merge de esos PRs se escala a LH**.
+
 Debe escalar a LH (no mergear) si el PR:
 
 - es de riesgo **high** (cambios arquitectónicos, de modelo de datos/persistencia, migraciones, seguridad/auth, o de comportamiento amplio del orquestador);
+- no tiene un registro de aprobación `success` para su head actual;
 - apunta a `main` o a `release/*`, o es un `hotfix/*`;
 - toca `.github/workflows/`, branch protection/rulesets o permisos del repo;
 - toca secretos, `.env*`, credenciales o scripts de sync de secretos;
@@ -183,7 +188,8 @@ LOCAL_AI_REVIEWER_BACKEND=codex local-ai-reviewer.sh "$PR_NUMBER" lhpaul helm \
 
 - Configuración y contrato: [local AI reviewer](docs/local-ai-reviewer.md).
 - `RESULT=clean`, `BLOCKING_COUNT=0` y `REVIEWED_HEAD` igual al SHA completo del
-  head actual son la señal terminal; el archivo de evidencia debe confirmar ese
+  head actual son la señal terminal de este loop, no una aprobación (ver
+  "Registro de aprobación"); el archivo de evidencia debe confirmar ese
   mismo SHA y resultado. Un resultado previo a un push no limpia el head nuevo.
 - `RESULT=needs_fixes`: evaluar cada blocker y aplicar fixes puntuales dentro del
   alcance aprobado; luego commit, push y nueva revisión del head actual.
@@ -195,6 +201,27 @@ LOCAL_AI_REVIEWER_BACKEND=codex local-ai-reviewer.sh "$PR_NUMBER" lhpaul helm \
   comentarios en GitHub. CodeRabbit auto-review queda desactivado (#108).
 - Las referencias históricas a CodeRabbit en las categorías de fixes de este
   archivo también se aplican a findings equivalentes del reviewer local.
+
+#### Registro de aprobación (#175)
+
+Solo el servidor de Helm aprueba un PR. Reglas para todo agente:
+
+- Nunca aplicar ni quitar el label `ready-for-human-review`, ni escribir el
+  commit status `helm/review`. Solo Helm los escribe.
+- Reportar un PR como "ready for human review" solo si
+  `GET /api/approvals/<owner>/<repo>/<N>` devuelve `state: "success"` y su
+  `reviewedSha` es igual al head actual del PR:
+
+  ```bash
+  gh pr view N --json headRefOid --jq .headRefOid
+  curl -H "Authorization: Bearer $HELM_API_TOKEN" \
+    http://127.0.0.1:3001/api/approvals/<owner>/<repo>/N
+  ```
+
+- Cualquier otra respuesta (`pending`, `failure`, otro SHA, `404`, error o API
+  inaccesible) significa **no aprobado**, y así se reporta.
+- El status `helm/review` y el label son espejos del registro; no sirven como
+  evidencia. Detalle: [docs/review-labels.md](docs/review-labels.md).
 
 ### Categorías auto-fixables (lista viva)
 

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Review approval in the dashboard (#175, part 3 of 3).** The item view shows, for each pull
+  request, the approval state, the reviewed commit, the failure reason and whether a GitHub update is
+  still pending. `docs/review-labels.md` documents the status and label rules and how to make
+  `helm/review` a required check (a signal, not the approval gate); `docs/local-dev.md` documents the
+  approvals endpoint and the token permission.
 - **Server-owned review approval marker (#175, part 2 of 3).** The API keeps one approval record
   per pull request under `HELM_DATA_DIR/review-approvals/` and mirrors it to GitHub: the
   `helm/review` commit status, the `ready-for-human-review` label (applied only by Helm, removed
@@ -28,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `AGENT.md`: agents report a PR as ready for human review only from Helm's approval record for its
+  current head, and that record replaces the agent-observed `RESULT=clean` as Helm Dev's merge
+  condition. Until #174 ships, Helm Dev's own PRs have no record and their merges go to the owner
+  (#175).
 - Approval is stricter than the loop's job status: only a clean verdict on the current PR head
   passes. An external reviewer whose blockers are all suppressed (accepted or known false positive)
   counts as clean. A head left unreviewed by the code-reviewer's last mechanical push gets a new

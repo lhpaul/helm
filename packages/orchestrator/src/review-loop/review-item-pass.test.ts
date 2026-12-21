@@ -608,11 +608,30 @@ describe('runReviewItemPass', () => {
     expect(summaryBody()).toContain('Bug in src/d.ts');
   });
 
-  it('still returns the outcome when the summary comment cannot be posted', async () => {
+  it('is never clean when the summary comment cannot be posted', async () => {
     upsertSpy.mockRejectedValue(new Error('gh failed'));
     const result = await runReviewItemPass(makeParams());
 
-    expect(result.outcome).toBe('clean');
+    expect(result.outcome).toBe('unavailable');
+    expect(result.approval).toEqual({ verdict: 'reviewer_unavailable', reviewedSha: HEAD });
     expect(result.summaryPosted).toBe(false);
+    expect(result.unavailableReasons).toContain(
+      'The review summary could not be posted on the PR.',
+    );
+  });
+
+  it('a needs_fixes pass whose summary cannot be posted is unavailable and keeps its findings', async () => {
+    upsertSpy.mockRejectedValue(new Error('gh failed'));
+    const result = await runReviewItemPass(
+      makeParams({
+        runtime: makeRuntime({ 'code-reviewer': CHANGES('Code', 'Bug in src/e.ts') }),
+        product: makeProduct({
+          review: { loop: { adjudication: { enabled: false } } },
+        } as Partial<Product>),
+      }),
+    );
+
+    expect(result.outcome).toBe('unavailable');
+    expect(result.blockingFindings).toHaveLength(1);
   });
 });

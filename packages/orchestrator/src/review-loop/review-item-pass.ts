@@ -62,7 +62,11 @@ export type RunReviewItemPassParams = {
   externalId: string;
   product: Product;
   prUrl: string;
-  /** The PR's own repo (never assumed to be `code_repos[0]`). */
+  /**
+   * The PR's own repo (never assumed to be `code_repos[0]`). The caller only
+   * runs a pass for a same-repo head: fork PRs are refused before any agent
+   * runs (spec #174, eligibility 2), so the head branch is cloned from here.
+   */
   codeRepo: CodeRepo;
   /** The PR's head branch. */
   branchName: string;
@@ -452,7 +456,7 @@ export async function runReviewItemPass(
     outcome = 'unavailable';
   }
 
-  const approval: ReviewApproval =
+  let approval: ReviewApproval =
     outcome === 'clean'
       ? approvalOf('clean', reviewedSha)
       : outcome === 'needs_fixes'
@@ -484,6 +488,13 @@ export async function runReviewItemPass(
       '[review-item] Summary comment not posted:',
       err instanceof Error ? err.message : String(err),
     );
+    // The summary is the pass's required evidence on the PR: without it a
+    // verdict is never reported. Findings stay in the result.
+    if (outcome === 'clean' || outcome === 'needs_fixes') {
+      outcome = 'unavailable';
+      unavailableReasons.push('The review summary could not be posted on the PR.');
+      approval = approvalOf('reviewer_unavailable', reviewedSha);
+    }
   }
 
   return {

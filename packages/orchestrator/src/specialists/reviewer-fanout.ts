@@ -28,6 +28,7 @@ import {
   provisionReviewerWorkspace,
   pushReviewerPatches,
   fetchReviewBase,
+  REVIEW_ITEM_CLONE_TIMEOUT_MS,
   artifactFileFor,
   artifactsDirFor,
   type OnBeforeOwnPush,
@@ -746,12 +747,20 @@ export async function fanoutReviewers(
   // the remote, so each reviewer workspace contains the real PR contents.
   const provisionResults = await Promise.allSettled(
     REVIEWER_KINDS.map((kind) =>
-      provisionReviewerWorkspace({ externalId, codeRepo, githubToken, branchName }, runGit).then(
-        (result) => ({
-          kind,
-          workspacePath: result.workspacePath,
-        }),
-      ),
+      provisionReviewerWorkspace(
+        {
+          externalId,
+          codeRepo,
+          githubToken,
+          branchName,
+          // Review items bound the clone (#174); tracked items keep today's clone.
+          ...(prContext ? { cloneTimeoutMs: REVIEW_ITEM_CLONE_TIMEOUT_MS } : {}),
+        },
+        runGit,
+      ).then((result) => ({
+        kind,
+        workspacePath: result.workspacePath,
+      })),
     ),
   );
 

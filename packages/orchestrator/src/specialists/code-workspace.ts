@@ -44,6 +44,11 @@ export type ProvisionWorkspaceOpts = {
   branchName?: string;
   /** GitHub personal access token (repo scope). */
   githubToken: string;
+  /**
+   * Deadline for the reviewer clone (#174). Unset keeps today's unbounded
+   * clone; a timeout fails provisioning and removes the workspace.
+   */
+  cloneTimeoutMs?: number;
 };
 
 export type ProvisionWorkspaceResult = {
@@ -363,9 +368,20 @@ export async function provisionReviewerWorkspace(
   // If the branch does not exist on the remote, git will fail with a clear
   // "Remote branch X not found in upstream origin" message.
   try {
-    await runGit(['clone', '--depth', '1', '--branch', branch, authenticatedUrl, workspacePath], {
-      cwd: tmpdir(),
-    });
+    const cloneArgs = [
+      'clone',
+      '--depth',
+      '1',
+      '--branch',
+      branch,
+      authenticatedUrl,
+      workspacePath,
+    ];
+    if (opts.cloneTimeoutMs) {
+      await runGitWithDeadline(runGit, cloneArgs, tmpdir(), opts.cloneTimeoutMs);
+    } else {
+      await runGit(cloneArgs, { cwd: tmpdir() });
+    }
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
     await rm(workspacePath, { recursive: true, force: true }).catch(() => {});
@@ -422,6 +438,9 @@ export type FetchReviewBaseOpts = {
 
 /** Fetch depths tried in order until the base and head share a merge base. */
 export const REVIEW_BASE_FETCH_DEPTHS: readonly number[] = [50, 500, 5000];
+
+/** Clone deadline for review-item workspaces (#174): a stalled remote ends the pass unavailable. */
+export const REVIEW_ITEM_CLONE_TIMEOUT_MS = 300_000;
 
 /** Upper bound for one git step of `fetchReviewBase`: a stalled remote fails the base fetch. */
 export const REVIEW_BASE_GIT_TIMEOUT_MS = 120_000;

@@ -1049,3 +1049,46 @@ describe('fetchReviewBase', () => {
     expect(runGit).not.toHaveBeenCalled();
   });
 });
+
+describe('provisionReviewerWorkspace cloneTimeoutMs (#174)', () => {
+  it('fails provisioning on a stalled clone and removes the workspace', async () => {
+    let dest = '';
+    const runGit: RunGit = vi
+      .fn()
+      .mockImplementation(async (args: string[], opts: { timeoutMs?: number }) => {
+        dest = args[args.length - 1]!;
+        expect(opts.timeoutMs).toBe(20);
+        return new Promise(() => {});
+      });
+
+    await expect(
+      provisionReviewerWorkspace(
+        {
+          externalId: 'pr.o.r.1',
+          codeRepo: makeCodeRepo(),
+          githubToken: 'tok',
+          branchName: 'fix/x',
+          cloneTimeoutMs: 20,
+        },
+        runGit,
+      ),
+    ).rejects.toThrow(/Failed to clone review branch 'fix\/x'.*timed out/);
+    await expect(access(dest)).rejects.toThrow();
+  });
+
+  it('without the option, calls the clone exactly as before (no timeout)', async () => {
+    const runGit: RunGit = vi.fn().mockImplementation(async (args: string[], opts: object) => {
+      if (args[0] === 'clone') {
+        expect(opts).toEqual({ cwd: tmpdir() });
+        throw new Error('stop here');
+      }
+      return { stdout: '' };
+    });
+    await expect(
+      provisionReviewerWorkspace(
+        { externalId: 'HLM-1', codeRepo: makeCodeRepo(), githubToken: 'tok' },
+        runGit,
+      ),
+    ).rejects.toThrow(/Failed to clone/);
+  });
+});

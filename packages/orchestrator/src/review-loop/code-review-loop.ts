@@ -27,6 +27,7 @@ import { fetchSpecForPlan, type FetchFn } from '../specialists/fetch-product-con
 import {
   provisionReviewerWorkspace,
   fetchReviewBase,
+  REVIEW_ITEM_CLONE_TIMEOUT_MS,
   artifactsDirFor,
   type OnBeforeOwnPush,
 } from '../specialists/code-workspace.js';
@@ -1517,6 +1518,7 @@ async function runAdjudicationPass(input: {
         codeRepo: input.codeRepo,
         branchName: input.branchName,
         githubToken: input.githubToken,
+        ...(input.prContext ? { cloneTimeoutMs: REVIEW_ITEM_CLONE_TIMEOUT_MS } : {}),
       },
       input.runGit,
     );

@@ -52,7 +52,7 @@ function cap(text: string, max: number): string {
 }
 
 /** Bounds every knowledge request: a stalled fetch must not block the pass. */
-function withTimeout(fetchFn: FetchFn): FetchFn {
+export function withKnowledgeFetchTimeout(fetchFn: FetchFn): FetchFn {
   return ((input: Parameters<FetchFn>[0], init?: Parameters<FetchFn>[1]) =>
     fetchFn(input, {
       ...init,
@@ -134,7 +134,7 @@ export async function loadReviewKnowledgeContext(
   if (!parsed) return { unavailable: true };
   const { owner, repo } = parsed;
   const branch = product.knowledge_repo.default_branch;
-  const bounded = withTimeout(fetchFn);
+  const bounded = withKnowledgeFetchTimeout(fetchFn);
 
   const [strategy, adrIndex] = await Promise.allSettled([
     fetchRawFile(owner, repo, branch, 'strategy.md', githubToken, bounded),

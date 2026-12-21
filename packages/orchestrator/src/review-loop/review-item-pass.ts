@@ -42,7 +42,11 @@ import { catalogEntriesForStage } from './catalog-prompt.js';
 import { collectGateFindings } from './finding-fingerprint.js';
 import type { StoredAcceptedFinding } from './accept-finding.js';
 import type { StoredResolvedProductDecision } from './adjudication.js';
-import { loadReviewKnowledgeContext, type ReviewPrContext } from './pr-context.js';
+import {
+  loadReviewKnowledgeContext,
+  withKnowledgeFetchTimeout,
+  type ReviewPrContext,
+} from './pr-context.js';
 import {
   upsertReviewItemSummaryComment,
   type ReviewItemBlockingFinding,
@@ -247,7 +251,12 @@ export async function runReviewItemPass(
     knowledge,
   };
 
-  const catalog = await fetchFalsePositivesCatalog(product, githubToken, params.fetchFn);
+  // Bounded: a stalled request falls back to the built-in catalog.
+  const catalog = await fetchFalsePositivesCatalog(
+    product,
+    githubToken,
+    withKnowledgeFetchTimeout(params.fetchFn ?? fetch),
+  );
   const acceptedFindings = await resolveAcceptedFindings(params);
   const transformReviewComment = await buildFalsePositiveReviewerCommentTransform(
     {},

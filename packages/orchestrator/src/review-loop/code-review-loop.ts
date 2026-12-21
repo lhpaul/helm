@@ -38,7 +38,12 @@ import {
   type ReviewApproval,
   type ReviewHeadOutcome,
 } from './approval.js';
-import { defaultRunGh, type RunGit, type RunGh } from '../specialists/git-helpers.js';
+import {
+  defaultRunGh,
+  defaultRunGit,
+  type RunGit,
+  type RunGh,
+} from '../specialists/git-helpers.js';
 import { runExternalReviewIfConfigured, parsePullRequestRef } from '../external-review/run.js';
 import type { RunExternalReviewDeps } from '../external-review/run.js';
 import type { ExternalReviewResult, NormalizedFinding } from '../external-review/types.js';
@@ -1527,6 +1532,12 @@ async function runAdjudicationPass(input: {
           headSha: input.prContext.headSha,
         },
         input.runGit,
+      );
+      // The branch tip may have moved since the reviewers cloned: adjudicate
+      // the files of the exact head they reviewed.
+      await (input.runGit ?? defaultRunGit)(
+        ['checkout', '--quiet', '--detach', input.prContext.headSha],
+        { cwd: workspacePath },
       );
     }
 

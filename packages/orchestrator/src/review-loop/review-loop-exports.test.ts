@@ -163,9 +163,15 @@ describe('adjudicateFindings', () => {
     const specSpy = vi.spyOn(fetchProductContextModule, 'fetchSpecForPlan');
     const baseSpy = vi.spyOn(codeWorkspaceModule, 'fetchReviewBase').mockResolvedValue(undefined);
     const rt = runtime();
-    const runGit: RunGit = vi.fn();
+    const runGit: RunGit = vi.fn(async () => {
+      expect(rt.spawn).not.toHaveBeenCalled();
+      return { stdout: '' };
+    });
     const outcome = await adjudicateFindings({ ...baseInput(), runtime: rt, runGit, prContext });
 
+    expect(runGit).toHaveBeenCalledWith(['checkout', '--quiet', '--detach', HEAD], {
+      cwd: '/tmp/helm-test-adjudicator',
+    });
     expect(specSpy).not.toHaveBeenCalled();
     expect(baseSpy).toHaveBeenCalledWith(
       expect.objectContaining({

@@ -416,6 +416,21 @@ describe('runReviewItemPass', () => {
     expect(summaryBody()).toContain('Knowledge context unavailable');
   });
 
+  it('bounds the false-positive catalog fetch with a timeout', async () => {
+    const base = makeFetch();
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (String(input).endsWith('/false-positives.md')) signals.push(init?.signal);
+      return base(input, init);
+    }) as unknown as typeof fetch;
+
+    const result = await runReviewItemPass(makeParams({ fetchFn }));
+
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(result.outcome).toBe('clean');
+  });
+
   it('fetches the PR base into the shallow clones before any reviewer runs', async () => {
     const runGit = makeRunGit();
     const runtime = makeRuntime();

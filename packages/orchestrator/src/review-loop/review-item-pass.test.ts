@@ -586,6 +586,28 @@ describe('runReviewItemPass', () => {
     );
   });
 
+  it('is unavailable, keeping the findings, when blockers exist but the PR range cannot be read', async () => {
+    const result = await runReviewItemPass(
+      makeParams({
+        runtime: makeRuntime({ 'code-reviewer': CHANGES('Code', 'Bug in src/d.ts') }),
+        product: makeProduct({
+          review: { loop: { adjudication: { enabled: false } } },
+        } as Partial<Product>),
+        readPullRequestRange: async () => {
+          throw new Error('API down');
+        },
+      }),
+    );
+
+    expect(result.outcome).toBe('unavailable');
+    expect(result.approval.verdict).toBe('missing_evidence');
+    expect(result.blockingFindings).toEqual([expect.objectContaining({ source: 'code' })]);
+    expect(result.unavailableReasons).toContain(
+      'The PR head could not be confirmed after the pass.',
+    );
+    expect(summaryBody()).toContain('Bug in src/d.ts');
+  });
+
   it('still returns the outcome when the summary comment cannot be posted', async () => {
     upsertSpy.mockRejectedValue(new Error('gh failed'));
     const result = await runReviewItemPass(makeParams());

@@ -421,11 +421,18 @@ export async function runReviewItemPass(
   }
 
   // A push or a base re-target during the pass makes this result stale.
-  let rangeConfirmed = false;
+  // An unconfirmed range is never a verdict: the findings stay in the result,
+  // but the outcome is unavailable, whatever they are.
   if (!superseded) {
     const current = await readCurrentRange(params);
-    if (current && !sameRange(current, target)) superseded = true;
-    rangeConfirmed = current !== undefined && !superseded;
+    if (current && !sameRange(current, target)) {
+      superseded = true;
+    } else if (!current) {
+      markUnavailable(
+        'The PR head could not be confirmed after the pass.',
+        approvalOf('missing_evidence', reviewedSha),
+      );
+    }
   }
 
   let outcome: ReviewItemOutcome;
@@ -435,11 +442,11 @@ export async function runReviewItemPass(
     outcome = 'unavailable';
   } else if (blockingFindings.length > 0) {
     outcome = 'needs_fixes';
-  } else if (rangeConfirmed && reviewedSha === target.headSha && FULL_SHA_RE.test(reviewedSha)) {
+  } else if (reviewedSha === target.headSha && FULL_SHA_RE.test(reviewedSha)) {
     outcome = 'clean';
   } else {
     markUnavailable(
-      'The PR head could not be confirmed after the pass.',
+      'The reviewed head could not be confirmed.',
       approvalOf('missing_evidence', reviewedSha),
     );
     outcome = 'unavailable';

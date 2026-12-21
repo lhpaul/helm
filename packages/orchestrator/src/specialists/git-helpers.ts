@@ -18,7 +18,8 @@ const execFileAsync = promisify(execFile);
  */
 export type RunGit = (
   args: string[],
-  opts: { cwd: string; env?: NodeJS.ProcessEnv },
+  /** `timeoutMs`, when set, kills the default runner's subprocess after that long. */
+  opts: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number },
 ) => Promise<{ stdout: string }>;
 
 /**
@@ -38,6 +39,7 @@ export const defaultRunGit: RunGit = async (args, opts) => {
   const { stdout } = await execFileAsync('git', args, {
     cwd: opts.cwd,
     env: { ...process.env, ...opts.env, GIT_TERMINAL_PROMPT: '0' },
+    ...(opts.timeoutMs ? { timeout: opts.timeoutMs, killSignal: 'SIGKILL' as const } : {}),
   });
   return { stdout };
 };

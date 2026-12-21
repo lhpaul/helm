@@ -1009,6 +1009,29 @@ describe('fetchReviewBase', () => {
     expect((err as Error).message).not.toContain(TOKEN);
   });
 
+  it('bounds a stalled fetch and reports it as a base-fetch failure', async () => {
+    const runGit: RunGit = vi
+      .fn()
+      .mockImplementation((_args: string[], opts: { timeoutMs?: number }) => {
+        expect(opts.timeoutMs).toBe(20);
+        return new Promise(() => {});
+      });
+
+    await expect(
+      fetchReviewBase(
+        {
+          workspacePath: '/ws',
+          codeRepo: makeCodeRepo(),
+          githubToken: TOKEN,
+          baseSha: BASE,
+          headSha: HEAD,
+        },
+        runGit,
+        20,
+      ),
+    ).rejects.toThrow(/Failed to fetch the PR base .*timed out/);
+  });
+
   it('rejects malformed SHAs before running git', async () => {
     const runGit: RunGit = vi.fn();
     await expect(

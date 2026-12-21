@@ -423,6 +423,35 @@ export type FetchReviewBaseOpts = {
 /** Fetch depths tried in order until the base and head share a merge base. */
 export const REVIEW_BASE_FETCH_DEPTHS: readonly number[] = [50, 500, 5000];
 
+/** Upper bound for one git step of `fetchReviewBase`: a stalled remote fails the base fetch. */
+export const REVIEW_BASE_GIT_TIMEOUT_MS = 120_000;
+
+/**
+ * Runs one git step with a deadline. `timeoutMs` kills the default runner's
+ * subprocess; the race also bounds injected runners that ignore it.
+ */
+async function runGitWithDeadline(
+  runGit: RunGit,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+): Promise<{ stdout: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      runGit(args, { cwd, timeoutMs }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`git ${args[0]} timed out after ${timeoutMs} ms`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 const FULL_SHA_RE = /^[a-f\d]{40}$/;
 
 /**
@@ -440,6 +469,7 @@ const FULL_SHA_RE = /^[a-f\d]{40}$/;
 export async function fetchReviewBase(
   opts: FetchReviewBaseOpts,
   runGit: RunGit = defaultRunGit,
+  timeoutMs: number = REVIEW_BASE_GIT_TIMEOUT_MS,
 ): Promise<void> {
   const { workspacePath, codeRepo, githubToken, baseSha, headSha } = opts;
   if (!FULL_SHA_RE.test(baseSha) || !FULL_SHA_RE.test(headSha)) {
@@ -453,7 +483,8 @@ export async function fetchReviewBase(
 
   for (const depth of REVIEW_BASE_FETCH_DEPTHS) {
     try {
-      await runGit(
+      await runGitWithDeadline(
+        runGit,
         [
           'fetch',
           '--no-tags',
@@ -463,7 +494,8 @@ export async function fetchReviewBase(
           baseSha,
           headSha,
         ],
-        { cwd: workspacePath },
+        workspacePath,
+        timeoutMs,
       );
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
@@ -472,7 +504,12 @@ export async function fetchReviewBase(
       );
     }
     try {
-      const { stdout } = await runGit(['merge-base', baseSha, headSha], { cwd: workspacePath });
+      const { stdout } = await runGitWithDeadline(
+        runGit,
+        ['merge-base', baseSha, headSha],
+        workspacePath,
+        timeoutMs,
+      );
       if (FULL_SHA_RE.test(stdout.trim())) return;
     } catch {
       // No merge base at this depth yet: deepen and retry.

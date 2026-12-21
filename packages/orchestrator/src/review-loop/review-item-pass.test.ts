@@ -20,7 +20,7 @@ import * as externalRunModule from '../external-review/run.js';
 import type { ExternalReviewResult } from '../external-review/types.js';
 import { REVIEW_LOOP_SUMMARY_MARKER, SPEC_DEPENDENT_CHECKS_LINE } from './summary.js';
 import { KNOWLEDGE_CONTEXT_UNAVAILABLE } from './pr-context.js';
-import { runReviewItemPass, type RunReviewItemPassParams } from './review-item-pass.js';
+import { boundRunGh, runReviewItemPass, type RunReviewItemPassParams } from './review-item-pass.js';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -648,5 +648,56 @@ describe('runReviewItemPass', () => {
 
     expect(result.outcome).toBe('unavailable');
     expect(result.blockingFindings).toHaveLength(1);
+  });
+});
+
+describe('boundRunGh', () => {
+  it('passes a deadline to the runner and rejects a stalled call', async () => {
+    const seen: (number | undefined)[] = [];
+    const stalled: RunGh = vi.fn((_args: string[], opts: { timeoutMs?: number }) => {
+      seen.push(opts.timeoutMs);
+      return new Promise<{ stdout: string }>(() => {});
+    });
+
+    await expect(boundRunGh(stalled, 20)(['api', 'x'], {})).rejects.toThrow(/gh api timed out/);
+    expect(seen).toEqual([20]);
+  });
+
+  it('keeps a shorter deadline the caller already set', async () => {
+    const runGh: RunGh = vi.fn(async () => ({ stdout: 'ok' }));
+    await expect(boundRunGh(runGh, 1_000)(['pr'], { timeoutMs: 10 })).resolves.toEqual({
+      stdout: 'ok',
+    });
+    expect(runGh).toHaveBeenCalledWith(['pr'], { timeoutMs: 10 });
+  });
+
+  it('a stalled summary upsert ends the pass unavailable instead of hanging', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      upsertSpy.mockImplementation((_opts, runGh) =>
+        runGh!(['api', 'comments'], {}).then(() => {}),
+      );
+      const runGh: RunGh = vi.fn((args: string[]) => {
+        if (args[0] === 'pr') {
+          return Promise.resolve({
+            stdout: JSON.stringify({ headRefOid: HEAD, baseRefName: 'develop', baseRefOid: BASE }),
+          });
+        }
+        if (args[1] === 'comments') return new Promise<{ stdout: string }>(() => {});
+        return Promise.resolve({ stdout: '' });
+      });
+      const pass = runReviewItemPass(makeParams({ runGh }));
+      await vi.waitFor(async () => {
+        await vi.advanceTimersByTimeAsync(61_000);
+        expect(upsertSpy).toHaveBeenCalled();
+      });
+      await vi.advanceTimersByTimeAsync(61_000);
+      const result = await pass;
+
+      expect(result.outcome).toBe('unavailable');
+      expect(result.summaryPosted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -124,6 +124,33 @@ export type ReviewItemPassResult = {
 };
 
 const RANGE_LOOKUP_TIMEOUT_MS = 20_000;
+/** Deadline for every `gh` call the pass makes (comments, PR files, summary, range). */
+export const REVIEW_ITEM_GH_TIMEOUT_MS = 60_000;
+
+/**
+ * Wraps a gh runner so no call can stall the pass: `timeoutMs` kills the
+ * default runner's subprocess, and the race bounds injected runners too. A
+ * caller's own, shorter `timeoutMs` wins.
+ */
+export function boundRunGh(runGh: RunGh, timeoutMs = REVIEW_ITEM_GH_TIMEOUT_MS): RunGh {
+  return async (args, opts) => {
+    const limit = Math.min(opts.timeoutMs ?? timeoutMs, timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        runGh(args, { ...opts, timeoutMs: limit }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`gh ${args[0] ?? ''} timed out after ${limit} ms`)),
+            limit,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+}
 const FULL_SHA_RE = /^[a-f\d]{40}$/;
 
 async function defaultReadPullRequestRange(
@@ -222,8 +249,12 @@ function reviewerUnavailableReason(result: ReviewerResult): string | undefined {
  * Never throws for expected failures: they end the pass `unavailable`.
  */
 export async function runReviewItemPass(
-  params: RunReviewItemPassParams,
+  input: RunReviewItemPassParams,
 ): Promise<ReviewItemPassResult> {
+  const params: RunReviewItemPassParams = {
+    ...input,
+    runGh: boundRunGh(input.runGh ?? defaultRunGh),
+  };
   const { product, target, githubToken } = params;
   const loopConfig = resolveReviewLoopConfig(product);
   const externalProvider = product.review?.external?.provider;

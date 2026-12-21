@@ -408,6 +408,81 @@ export async function provisionReviewerWorkspace(
   return { workspacePath, branchName: branch, artifactsPath };
 }
 
+// ── fetchReviewBase (#174) ────────────────────────────────────────────────────
+
+export type FetchReviewBaseOpts = {
+  workspacePath: string;
+  codeRepo: CodeRepo;
+  githubToken: string;
+  /** The PR's base commit (`base.sha`). */
+  baseSha: string;
+  /** The commit the workspace was cloned at (the PR head). */
+  headSha: string;
+};
+
+/** Fetch depths tried in order until the base and head share a merge base. */
+export const REVIEW_BASE_FETCH_DEPTHS: readonly number[] = [50, 500, 5000];
+
+const FULL_SHA_RE = /^[a-f\d]{40}$/;
+
+/**
+ * Brings a PR's base commit into a shallow reviewer clone, so reviewers can
+ * diff the exact range `<baseSha>...<headSha>` (#174, review items).
+ *
+ * Fetches the base and head commits at increasing depths until
+ * `git merge-base` finds a common ancestor. The authenticated URL is passed
+ * only on the command line and `--no-write-fetch-head` keeps it out of
+ * `.git/FETCH_HEAD`, so the token never lands on disk in the workspace.
+ *
+ * @throws when the SHAs are malformed, a fetch fails, or no merge base exists
+ *         within the deepest fetch. Token is always sanitized from errors.
+ */
+export async function fetchReviewBase(
+  opts: FetchReviewBaseOpts,
+  runGit: RunGit = defaultRunGit,
+): Promise<void> {
+  const { workspacePath, codeRepo, githubToken, baseSha, headSha } = opts;
+  if (!FULL_SHA_RE.test(baseSha) || !FULL_SHA_RE.test(headSha)) {
+    throw new Error('[code-workspace] fetchReviewBase needs full base and head SHAs');
+  }
+  const parsed = parseGitHubRepoUrl(codeRepo.url);
+  if (!parsed) {
+    throw new Error(`[code-workspace] Cannot parse code repo URL: ${codeRepo.url}`);
+  }
+  const authenticatedUrl = buildAuthenticatedUrl(parsed.owner, parsed.repo, githubToken);
+
+  for (const depth of REVIEW_BASE_FETCH_DEPTHS) {
+    try {
+      await runGit(
+        [
+          'fetch',
+          '--no-tags',
+          '--no-write-fetch-head',
+          `--depth=${depth}`,
+          authenticatedUrl,
+          baseSha,
+          headSha,
+        ],
+        { cwd: workspacePath },
+      );
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `[code-workspace] Failed to fetch the PR base ${baseSha.slice(0, 7)}: ${sanitizeToken(raw, githubToken)}`,
+      );
+    }
+    try {
+      const { stdout } = await runGit(['merge-base', baseSha, headSha], { cwd: workspacePath });
+      if (FULL_SHA_RE.test(stdout.trim())) return;
+    } catch {
+      // No merge base at this depth yet: deepen and retry.
+    }
+  }
+  throw new Error(
+    `[code-workspace] No merge base between ${baseSha.slice(0, 7)} and ${headSha.slice(0, 7)} within depth ${REVIEW_BASE_FETCH_DEPTHS.at(-1)}`,
+  );
+}
+
 // ── openCodePR ────────────────────────────────────────────────────────────────
 
 /**

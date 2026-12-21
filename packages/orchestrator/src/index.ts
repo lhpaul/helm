@@ -65,6 +65,15 @@ export type {
 } from './review-loop/cumulative-ledger.js';
 export type { StopRuleEscalationReason } from './review-loop/stop-rule.js';
 
+// Findings-only review pass for PRs made outside the workflow (#174, ADR-048)
+export { runReviewItemPass } from './review-loop/review-item-pass.js';
+export type {
+  PullRequestRange,
+  ReviewItemPassResult,
+  RunReviewItemPassParams,
+} from './review-loop/review-item-pass.js';
+export type { ReviewItemBlockingFinding, ReviewItemOutcome } from './review-loop/summary.js';
+
 // Product-readiness gate (ADR-026)
 export { checkProductReadiness } from './readiness.js';
 export type { ReadinessResult, MissingContextEntry } from './readiness.js';

@@ -8,6 +8,8 @@ import {
   provisionReviewerWorkspace,
   openCodePR,
   pushReviewerPatches,
+  fetchReviewBase,
+  REVIEW_BASE_FETCH_DEPTHS,
   artifactsDirFor,
   artifactFileFor,
 } from './code-workspace.js';
@@ -895,5 +897,132 @@ describe('pushReviewerPatches — own-push announcement (#175)', () => {
 
     expect(order).toContain('push');
     error.mockRestore();
+  });
+});
+
+// ── fetchReviewBase (#174) ────────────────────────────────────────────────────
+
+describe('fetchReviewBase', () => {
+  const BASE = 'b'.repeat(40);
+  const HEAD = 'a'.repeat(40);
+  const TOKEN = 'ghp_secret_token';
+
+  it('fetches base and head without writing FETCH_HEAD and stops at the first merge base', async () => {
+    const calls: string[][] = [];
+    const runGit: RunGit = vi.fn().mockImplementation(async (args: string[]) => {
+      calls.push([...args]);
+      return { stdout: args[0] === 'merge-base' ? `${BASE}\n` : '' };
+    });
+
+    await fetchReviewBase(
+      {
+        workspacePath: '/ws',
+        codeRepo: makeCodeRepo(),
+        githubToken: TOKEN,
+        baseSha: BASE,
+        headSha: HEAD,
+      },
+      runGit,
+    );
+
+    expect(calls).toEqual([
+      [
+        'fetch',
+        '--no-tags',
+        '--no-write-fetch-head',
+        `--depth=${REVIEW_BASE_FETCH_DEPTHS[0]}`,
+        `https://x-access-token:${TOKEN}@github.com/test-org/test-repo`,
+        BASE,
+        HEAD,
+      ],
+      ['merge-base', BASE, HEAD],
+    ]);
+  });
+
+  it('deepens until a merge base exists', async () => {
+    let mergeBaseCalls = 0;
+    const depths: string[] = [];
+    const runGit: RunGit = vi.fn().mockImplementation(async (args: string[]) => {
+      if (args[0] === 'fetch') depths.push(args[3]!);
+      if (args[0] === 'merge-base') {
+        mergeBaseCalls += 1;
+        if (mergeBaseCalls < 2) throw new Error('no merge base');
+        return { stdout: `${BASE}\n` };
+      }
+      return { stdout: '' };
+    });
+
+    await fetchReviewBase(
+      {
+        workspacePath: '/ws',
+        codeRepo: makeCodeRepo(),
+        githubToken: TOKEN,
+        baseSha: BASE,
+        headSha: HEAD,
+      },
+      runGit,
+    );
+    expect(depths).toEqual(REVIEW_BASE_FETCH_DEPTHS.slice(0, 2).map((d) => `--depth=${d}`));
+  });
+
+  it('throws when no merge base exists within the deepest fetch', async () => {
+    const runGit: RunGit = vi.fn().mockImplementation(async (args: string[]) => {
+      if (args[0] === 'merge-base') throw new Error('no merge base');
+      return { stdout: '' };
+    });
+
+    await expect(
+      fetchReviewBase(
+        {
+          workspacePath: '/ws',
+          codeRepo: makeCodeRepo(),
+          githubToken: TOKEN,
+          baseSha: BASE,
+          headSha: HEAD,
+        },
+        runGit,
+      ),
+    ).rejects.toThrow(/No merge base/);
+    expect(runGit).toHaveBeenCalledTimes(REVIEW_BASE_FETCH_DEPTHS.length * 2);
+  });
+
+  it('sanitizes the token from a failed fetch', async () => {
+    const runGit: RunGit = vi
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          `fatal: unable to access https://x-access-token:${TOKEN}@github.com/test-org/test-repo`,
+        ),
+      );
+
+    const err = await fetchReviewBase(
+      {
+        workspacePath: '/ws',
+        codeRepo: makeCodeRepo(),
+        githubToken: TOKEN,
+        baseSha: BASE,
+        headSha: HEAD,
+      },
+      runGit,
+    ).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain(TOKEN);
+  });
+
+  it('rejects malformed SHAs before running git', async () => {
+    const runGit: RunGit = vi.fn();
+    await expect(
+      fetchReviewBase(
+        {
+          workspacePath: '/ws',
+          codeRepo: makeCodeRepo(),
+          githubToken: TOKEN,
+          baseSha: 'main',
+          headSha: HEAD,
+        },
+        runGit,
+      ),
+    ).rejects.toThrow(/full base and head SHAs/);
+    expect(runGit).not.toHaveBeenCalled();
   });
 });

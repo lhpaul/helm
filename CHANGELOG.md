@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Findings-only review pass for PRs made outside the workflow (#174, part 1 of 3).** The
+  orchestrator exports `runReviewItemPass`: it runs the internal reviewers, the external reviewer
+  once (no deferral or outbox entry) and the adjudicator on a PR's exact `<base>...<head>` range,
+  then always upserts the review summary with the reviewed SHA and an outcome of `clean`,
+  `needs_fixes`, `unavailable` or `superseded`. It never remediates or pushes, takes no stage
+  transition and never writes the review-loop ledger. Reviewer and adjudicator prompts get the PR
+  title and body as data, `REVIEW.md`, `strategy.md` and an ADR index; there is no spec. Nothing
+  calls the pass yet. Shared code gains default-preserving options (`pushPatches`, `prContext`,
+  `stopOnHeadChange`) and `adjudicateFindings`, extracted from the remediation pass; tracked-item
+  reviews behave as before.
 - **Review approval in the dashboard (#175, part 3 of 3).** The item view shows, for each pull
   request, the approval state, the reviewed commit, the failure reason and whether a GitHub update is
   still pending. `docs/review-labels.md` documents the status and label rules and how to make

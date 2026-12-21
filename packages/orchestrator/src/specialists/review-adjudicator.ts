@@ -27,6 +27,11 @@ import { formatCataloguedAdjudicationSection } from '../review-loop/catalog-prom
 import { formatStickyFindingsSection } from '../review-loop/sticky-prompt.js';
 import type { StickyFindingRecord } from '../review-loop/finding-fingerprint.js';
 import type { FalsePositiveEntry } from '../review-loop/false-positives.js';
+import {
+  formatPrContextSection,
+  formatPrRangeInstruction,
+  type ReviewPrContext,
+} from '../review-loop/pr-context.js';
 
 export const REVIEW_ADJUDICATOR_TIMEOUT_MS = 10 * 60 * 1_000;
 
@@ -60,6 +65,8 @@ export function buildReviewAdjudicatorParams(
     branchName?: string;
     /** True when this item already had a prior code-review fan-out (ADR-044). */
     subsequentReviewPass?: boolean;
+    /** Review-item context (#174). Absent for tracked items. */
+    prContext?: ReviewPrContext;
   } = {},
 ): SpawnParams {
   const specialistCfg = product.specialists['review-adjudicator'];
@@ -110,8 +117,11 @@ export function buildReviewAdjudicatorParams(
     '',
     `The working directory is a shallow clone of the \`${branchName}\` review branch.`,
     '',
-    `To inspect the diff: \`git fetch --depth 1 origin ${defaultBranch}\` then \`git diff origin/${defaultBranch}...HEAD\``,
+    options.prContext
+      ? formatPrRangeInstruction(options.prContext)
+      : `To inspect the diff: \`git fetch --depth 1 origin ${defaultBranch}\` then \`git diff origin/${defaultBranch}...HEAD\``,
     specSection,
+    ...(options.prContext ? [formatPrContextSection(options.prContext, 'adjudicator')] : []),
     '',
     'The code, security, test, and external review sections below are inputs — they may contradict each other.',
     ...reviewSections,

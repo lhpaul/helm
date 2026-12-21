@@ -26,6 +26,7 @@ import {
 import { fetchSpecForPlan, type FetchFn } from '../specialists/fetch-product-context.js';
 import {
   provisionReviewerWorkspace,
+  fetchReviewBase,
   artifactsDirFor,
   type OnBeforeOwnPush,
 } from '../specialists/code-workspace.js';
@@ -81,6 +82,7 @@ import {
 } from './finding-fingerprint.js';
 import { isEnoentError } from '../lib/fs-errors.js';
 import { type StoredResolvedProductDecision } from './adjudication.js';
+import type { ReviewPrContext } from './pr-context.js';
 import type { WorkflowStage } from '@helm/workflow';
 
 export type CodeReviewLoopResult = {
@@ -376,8 +378,8 @@ async function resolveCleanApproval(
  * the operator already dismissed mid-run. On the very first read there is
  * nothing in hand, so the enqueue-time snapshot is used.
  */
-async function resolveAcceptedFindings(
-  params: RunCodeReviewLoopParams,
+export async function resolveAcceptedFindings(
+  params: Pick<RunCodeReviewLoopParams, 'acceptedFindings' | 'loadAcceptedFindings'>,
   current?: StoredAcceptedFinding[],
 ): Promise<StoredAcceptedFinding[]> {
   const fallback = current ?? [...(params.acceptedFindings ?? [])];
@@ -393,7 +395,10 @@ async function resolveAcceptedFindings(
   }
 }
 
-function stageForLoopParams(params: RunCodeReviewLoopParams): ReviewLoopLane {
+/** Loop params that pick the lane (and false-positive catalog stage). */
+type LaneParams = Pick<RunCodeReviewLoopParams, 'mode' | 'kind'>;
+
+function stageForLoopParams(params: LaneParams): ReviewLoopLane {
   if (params.mode !== 'early-artifact') return 'code-review';
   return params.kind === 'spec' ? 'spec-draft' : 'plan-draft';
 }
@@ -436,8 +441,8 @@ function findFalsePositiveMatch(
   );
 }
 
-async function suppressFalsePositiveExternalFindings(
-  params: RunCodeReviewLoopParams,
+export async function suppressFalsePositiveExternalFindings(
+  params: LaneParams,
   findings: NormalizedFinding[],
   catalog: FalsePositiveEntry[],
   acceptedFindings: readonly StoredAcceptedFinding[] = [],
@@ -575,8 +580,8 @@ function rewriteReviewStatus(reviewContent: string, status: 'APPROVED' | 'CHANGE
  * is posted. Runs in every mode as of ADR-043 §1 — the severity cap that keeps
  * a code PR safe lives in the transform, not in a mode guard.
  */
-async function buildFalsePositiveReviewerCommentTransform(
-  params: RunCodeReviewLoopParams,
+export async function buildFalsePositiveReviewerCommentTransform(
+  params: LaneParams,
   catalog: FalsePositiveEntry[],
   acceptedFindings: readonly StoredAcceptedFinding[],
 ): Promise<ReviewCommentTransform | undefined> {
@@ -591,8 +596,8 @@ async function buildFalsePositiveReviewerCommentTransform(
  * catalogued finding stops driving `shouldRemediate`, the blocker count, and the
  * sticky baseline — not just the PR comment text (ADR-043 §1).
  */
-async function suppressFalsePositiveReviewerResults(
-  params: RunCodeReviewLoopParams,
+export async function suppressFalsePositiveReviewerResults(
+  params: LaneParams,
   results: ReviewerResult[],
   catalog: FalsePositiveEntry[],
   acceptedFindings: readonly StoredAcceptedFinding[] = [],
@@ -632,7 +637,7 @@ const HEAD_LOOKUP_TIMEOUT_MS = 20_000;
  * `undefined` so callers fall back to the recorded revision (#117).
  */
 async function resolveCurrentHeadRevision(
-  params: RunCodeReviewLoopParams,
+  params: Pick<RunCodeReviewLoopParams, 'runGh' | 'prUrl' | 'githubToken'>,
 ): Promise<string | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -659,7 +664,7 @@ async function resolveCurrentHeadRevision(
   }
 }
 
-type ExternalReviewLoopOutcome =
+export type ExternalReviewLoopOutcome =
   | { kind: 'continue'; external: ExternalReviewResult; targetRevision?: string }
   | {
       kind: 'defer';
@@ -677,10 +682,34 @@ type ExternalReviewLoopOutcome =
       targetRevision?: string;
     };
 
-async function runExternalReviewWithStopRule(
-  params: RunCodeReviewLoopParams,
+/** What the external-review wait reads from the loop params. */
+export type ExternalReviewWaitParams = Pick<
+  RunCodeReviewLoopParams,
+  | 'product'
+  | 'prUrl'
+  | 'githubToken'
+  | 'externalReviewDeps'
+  | 'targetRevision'
+  | 'mode'
+  | 'kind'
+  | 'sleep'
+  | 'runGh'
+>;
+
+/**
+ * Runs the configured external reviewer under the ADR-036 §6 stop rule. It
+ * writes no deferral intent or outbox entry itself; only `runCodeReviewLoop`
+ * does, around it.
+ *
+ * `stopOnHeadChange` (default false, #174): when the PR head moves, stop at
+ * once with a `head_changed` skip pinned to the new head instead of retrying
+ * on it, so a caller that reviews one fixed head can end superseded.
+ */
+export async function runExternalReviewWithStopRule(
+  params: ExternalReviewWaitParams,
   loopConfig: ReturnType<typeof resolveReviewLoopConfig>,
   onRevisionChange?: (to: string) => Promise<void>,
+  options: { stopOnHeadChange?: boolean } = {},
 ): Promise<ExternalReviewLoopOutcome> {
   const sleepFn = params.sleep ?? defaultSleep;
   let skipAttempt = 0;
@@ -707,6 +736,13 @@ async function runExternalReviewWithStopRule(
       const head = await resolveCurrentHeadRevision(params);
       if (head && head !== targetRevision) {
         targetRevision = head;
+        if (options.stopOnHeadChange) {
+          return {
+            kind: 'continue',
+            external: { status: 'skipped', reason: 'unavailable', providerReason: 'head_changed' },
+            targetRevision,
+          };
+        }
         await onRevisionChange?.(head);
         if (headChangeRetries < MAX_HEAD_CHANGE_RETRIES) {
           headChangeRetries += 1;
@@ -1399,7 +1435,7 @@ type RemediationPassOutcome =
       timedOut?: boolean;
     };
 
-type AdjudicationPassOutcome =
+export type AdjudicationPassOutcome =
   | { status: 'skipped' }
   | {
       status: 'auto_remediate';
@@ -1466,6 +1502,7 @@ async function runAdjudicationPass(input: {
   catalogEntries?: readonly FalsePositiveEntry[];
   stickyFindings?: readonly StickyFindingRecord[];
   subsequentReviewPass?: boolean;
+  prContext?: ReviewPrContext;
 }): Promise<AdjudicationPassOutcome> {
   let workspacePath = '';
   try {
@@ -1479,6 +1516,19 @@ async function runAdjudicationPass(input: {
       input.runGit,
     );
     workspacePath = provisioned.workspacePath;
+    if (input.prContext) {
+      // The adjudicator diffs the same exact range as the reviewers (#174).
+      await fetchReviewBase(
+        {
+          workspacePath,
+          codeRepo: input.codeRepo,
+          githubToken: input.githubToken,
+          baseSha: input.prContext.baseSha,
+          headSha: input.prContext.headSha,
+        },
+        input.runGit,
+      );
+    }
 
     const findingsByKind = buildFindingsByKind(input.fanoutResult, input.externalFindingsBody);
     let spec: string | undefined;
@@ -1503,7 +1553,8 @@ async function runAdjudicationPass(input: {
         if (!isEnoentError(err)) throw err;
         throw new Error(`Draft ${input.kind} artifact not found at ${artifactRelPath}`);
       }
-    } else {
+    } else if (!input.prContext) {
+      // A review item (#174) has no spec, so it is never fetched for one.
       try {
         spec =
           (await fetchSpecForPlan(
@@ -1535,6 +1586,7 @@ async function runAdjudicationPass(input: {
         codeRepo: input.codeRepo,
         branchName: input.branchName,
         subsequentReviewPass: input.subsequentReviewPass,
+        ...(input.prContext ? { prContext: input.prContext } : {}),
       },
     );
     const session = await input.runtime.spawn(params);
@@ -1657,7 +1709,7 @@ async function resolveSettledDecisions(input: {
   return [...(input.resolvedProductDecisions ?? [])];
 }
 
-async function runAdjudicationIfEnabled(input: {
+export type AdjudicateFindingsInput = {
   externalId: string;
   product: Product;
   prUrl: string;
@@ -1680,7 +1732,19 @@ async function runAdjudicationIfEnabled(input: {
   catalogEntries?: readonly FalsePositiveEntry[];
   stickyFindings?: readonly StickyFindingRecord[];
   subsequentReviewPass?: boolean;
-}): Promise<AdjudicationPassOutcome> {
+  /** Review-item context (#174): no spec is fetched and the prompt carries PR data. */
+  prContext?: ReviewPrContext;
+};
+
+/**
+ * Adjudicates the reviewers' findings (ADR-037) when adjudication is enabled:
+ * reloads settled decisions, runs the review-adjudicator and posts its comment.
+ * `runRemediationPass` calls it before remediating; the review-item pass
+ * (#174) calls it on its own, without remediation.
+ */
+export async function adjudicateFindings(
+  input: AdjudicateFindingsInput,
+): Promise<AdjudicationPassOutcome> {
   if (!input.loopConfig.adjudicationEnabled) {
     return { status: 'skipped' };
   }
@@ -1754,7 +1818,7 @@ async function runRemediationPass(input: {
   let totalCost = input.totalCost;
   let maxDuration = input.maxDuration;
 
-  const adjudication = await runAdjudicationIfEnabled({
+  const adjudication = await adjudicateFindings({
     externalId: input.externalId,
     product: input.product,
     prUrl: input.prUrl,

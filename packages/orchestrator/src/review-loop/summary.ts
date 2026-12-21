@@ -102,3 +102,109 @@ export async function upsertReviewLoopSummaryComment(input: {
     input.runGh,
   );
 }
+
+// ── Review items (#174) ───────────────────────────────────────────────────────
+
+export type ReviewItemOutcome = 'clean' | 'needs_fixes' | 'unavailable' | 'superseded';
+
+export type ReviewItemBlockingFinding = {
+  /** `code` | `security` | `test` for internal reviewers, the provider name for external. */
+  source: string;
+  severity: string;
+  title: string;
+  path?: string;
+};
+
+export const SPEC_DEPENDENT_CHECKS_LINE = 'Spec-dependent checks: not applicable (no spec)';
+
+const REVIEW_ITEM_OUTCOME_TEXT: Record<ReviewItemOutcome, string> = {
+  clean: 'no blocking findings',
+  needs_fixes: 'blocking findings below',
+  unavailable: 'the review is incomplete, so it is not clean',
+  superseded:
+    'the PR changed during the pass; no verdict for this head, the new head is reviewed next',
+};
+
+/**
+ * Summary comment for one review-item pass (#174). Always posted, whatever the
+ * outcome, under the same marker as the tracked loop's summary.
+ */
+export function formatReviewItemSummaryComment(input: {
+  outcome: ReviewItemOutcome;
+  /** Head the pass targeted. */
+  headSha: string;
+  baseRef: string;
+  baseSha: string;
+  /** Head the reviewers confirmed they looked at, when established. */
+  reviewedSha?: string;
+  externalProvider?: string;
+  blockingFindings: readonly ReviewItemBlockingFinding[];
+  unavailableReasons?: readonly string[];
+  knowledgeUnavailable?: boolean;
+  humanRequired?: boolean;
+}): string {
+  const reviewed = input.reviewedSha ?? input.headSha;
+  const lines = [
+    REVIEW_LOOP_SUMMARY_MARKER,
+    '## Review Summary',
+    '',
+    `**Reviewed SHA:** \`${reviewed}\`${input.reviewedSha ? '' : ' (not confirmed)'}`,
+    `**Range:** \`${input.baseSha}...${input.headSha}\` (base \`${escapeTableCell(input.baseRef)}\`)`,
+    `**Outcome:** ${input.outcome} — ${REVIEW_ITEM_OUTCOME_TEXT[input.outcome]}`,
+    `**External review:** ${input.externalProvider ?? 'none'}`,
+    '',
+    SPEC_DEPENDENT_CHECKS_LINE,
+  ];
+  if (input.knowledgeUnavailable) {
+    lines.push(
+      'Knowledge context unavailable: reviewers ran without part of the product knowledge.',
+    );
+  }
+  if (input.unavailableReasons && input.unavailableReasons.length > 0) {
+    lines.push('', '### Why the review is unavailable', '');
+    for (const reason of input.unavailableReasons) lines.push(`- ${escapeTableCell(reason)}`);
+  }
+  if (input.humanRequired) {
+    lines.push(
+      '',
+      'The review-adjudicator needs a human product or documentation decision: see its comment on this PR.',
+    );
+  }
+  lines.push('', `### Blocking findings (${input.blockingFindings.length})`, '');
+  if (input.blockingFindings.length === 0) {
+    lines.push('None.');
+  } else {
+    lines.push('| Source | Severity | Finding |', '| --- | --- | --- |');
+    for (const finding of input.blockingFindings) {
+      const where = finding.path ? ` (\`${escapeTableCell(finding.path)}\`)` : '';
+      lines.push(
+        `| ${escapeTableCell(finding.source)} | **${escapeTableCell(finding.severity.toUpperCase())}** | ${escapeTableCell(finding.title)}${where} |`,
+      );
+    }
+  }
+  lines.push(
+    '',
+    "_Helm reviews only and never pushes to this PR. Merge readiness is Helm's approval record; this comment does not grant approval._",
+    '',
+    '*Posted by Helm review.*',
+  );
+  return lines.join('\n');
+}
+
+export async function upsertReviewItemSummaryComment(
+  input: Parameters<typeof formatReviewItemSummaryComment>[0] & {
+    prUrl: string;
+    githubToken: string;
+    runGh?: RunGh;
+  },
+): Promise<void> {
+  await upsertPRCommentByMarker(
+    {
+      prUrl: input.prUrl,
+      body: formatReviewItemSummaryComment(input),
+      githubToken: input.githubToken,
+      marker: REVIEW_LOOP_SUMMARY_MARKER,
+    },
+    input.runGh,
+  );
+}

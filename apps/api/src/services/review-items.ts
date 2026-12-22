@@ -303,11 +303,8 @@ export class ReviewItemService {
    * Starts queued passes and settles the ones a restart or a deadline cut short.
    * It never creates work of its own, so an idle item is left alone.
    *
-   * That includes a base branch that only moved forward: a pass reviews
-   * `<base>...<head>`, which starts at their merge base, so the reviewed diff is
-   * still the same. Reviewing again on every merge to the base would also break
-   * the spec's bound of one pass per request, new head or decision. A re-target
-   * does change the diff, and arrives as its own event.
+   * That includes a PR whose base branch only moved forward. Its reviewed diff,
+   * `<base>...<head>`, starts at the merge base and is still the same.
    */
   async sweep(): Promise<void> {
     const jobStore = await getJobStore();
@@ -388,6 +385,9 @@ export class ReviewItemService {
     if (!pr.open) review.status = 'ended';
 
     // ── Did the reviewed diff change? ──
+    // `base.sha` is the base commit GitHub recorded for the PR when it was opened
+    // or last updated, not the tip of the base branch: merges to the base do not
+    // change it, so they neither reset an approval nor queue a pass.
     let rangeKey: string | null = null;
     if (pr.open) {
       const range = rangeOf(pr);

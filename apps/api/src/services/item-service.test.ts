@@ -559,3 +559,18 @@ describe('createItem', () => {
     expect(adapter.setSubStage).not.toHaveBeenCalled();
   });
 });
+
+describe('review items (#174)', () => {
+  it('are never written to the tracker', async () => {
+    store.transition.mockResolvedValue({ ...itemAt('code-review', 'pr.o.r.1'), kind: 'review' });
+    store.forceTransition.mockResolvedValue({
+      ...itemAt('code-review', 'pr.o.r.1'),
+      kind: 'review',
+    });
+    const input = { externalId: 'pr.o.r.1', productSlug: 'test-product', triggeredBy: 'human:x' };
+    await transitionItem({ ...input, toStage: 'merged' });
+    await forceTransitionItem({ ...input, fromStage: 'code-review', toStage: 'plan-ready' });
+    expect(mockGetAdapter).not.toHaveBeenCalled();
+    expect(adapter.setSubStage).not.toHaveBeenCalled();
+  });
+});

@@ -1,7 +1,10 @@
 import { createBunWebSocket } from 'hono/bun';
 import { apiAuthMiddleware, app } from './app.js';
+import { readGitHubTokenFromEnv } from './lib/github-token.js';
+import { createReviewGitHubClient } from './services/github-review.js';
 import { getJobStore } from './services/index.js';
 import { startReviewApprovals } from './services/review-approval-startup.js';
+import { startReviewItems } from './services/review-item-startup.js';
 import { buildListenConfig, formatListenUrl } from './server-config.js';
 
 const { upgradeWebSocket, websocket } = createBunWebSocket();
@@ -39,7 +42,10 @@ const orphansReconciled = getJobStore()
   });
 
 // Server-owned review approval marker (#175): records, mirrors and retry sweep.
-startReviewApprovals({ orphansReconciled });
+const reviewGitHub = createReviewGitHubClient(readGitHubTokenFromEnv);
+startReviewApprovals({ orphansReconciled, github: reviewGitHub });
+// Reviews of PRs made outside the workflow (#174); shares that sweep.
+startReviewItems(reviewGitHub);
 
 export default {
   hostname: listen.hostname,

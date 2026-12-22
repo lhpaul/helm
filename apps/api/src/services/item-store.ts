@@ -8,12 +8,19 @@ import type {
 import { readJson, writeJsonAtomic } from '@helm/storage';
 import { INITIAL_STAGE, validateTransition } from '@helm/workflow';
 import type { WorkflowStage } from '@helm/workflow';
-import { ItemAlreadyExistsError, ItemNotFoundError, StageMismatchError } from './errors.js';
-import { EXTERNAL_ID_REGEX } from './types.js';
+import {
+  ItemAlreadyExistsError,
+  ItemNotFoundError,
+  ReviewItemNotAllowedError,
+  StageMismatchError,
+} from './errors.js';
+import { EXTERNAL_ID_REGEX, isReviewItem } from './types.js';
 import type {
   AcceptedFinding,
   ItemState,
   ResolvedProductDecision,
+  ReviewItem,
+  ReviewItemData,
   WorkflowEvent,
 } from './types.js';
 
@@ -91,8 +98,6 @@ export class ItemStore {
         `ItemStore for "${this.productSlug}" cannot create an item for "${input.productSlug}"`,
       );
     }
-    const filePath = this.itemPath(input.externalId);
-    await mkdir(this.itemsDir, { recursive: true });
     const now = new Date().toISOString();
     const creationEvent: WorkflowEvent = {
       fromStage: null,
@@ -110,16 +115,63 @@ export class ItemStore {
       updatedAt: now,
     };
 
+    await this.writeNew(state);
+    return state;
+  }
+
+  /**
+   * Creates a review item (ADR-048) in `code-review`, where it stays. Writes the
+   * file directly: it has no tracker issue, so it never goes through `createItem`.
+   * Throws ItemAlreadyExistsError like {@link create}.
+   */
+  async createReviewItem(input: {
+    externalId: string;
+    triggeredBy: 'webhook:review-label' | 'api:reviews';
+    review: ReviewItemData;
+  }): Promise<ReviewItem> {
+    const now = new Date().toISOString();
+    const state: ReviewItem = {
+      externalId: input.externalId,
+      productSlug: this.productSlug,
+      kind: 'review',
+      currentStage: 'code-review',
+      history: [
+        { fromStage: null, toStage: 'code-review', triggeredBy: input.triggeredBy, at: now },
+      ],
+      review: structuredClone(input.review),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.writeNew(state);
+    return state;
+  }
+
+  /** Replaces a review item's `review` block, leaving decisions and accepts alone. */
+  async saveReview(externalId: string, review: ReviewItemData): Promise<ReviewItem> {
+    return this.withItemLock(externalId, async () => {
+      const current = await readJson<ItemState>(this.itemPath(externalId));
+      if (current === null || !isReviewItem(current)) throw new ItemNotFoundError(externalId);
+      const updated: ReviewItem = {
+        ...current,
+        review: structuredClone(review),
+        updatedAt: new Date().toISOString(),
+      };
+      await writeJsonAtomic(this.itemPath(externalId), updated);
+      return updated;
+    });
+  }
+
+  private async writeNew(state: ItemState): Promise<void> {
+    const filePath = this.itemPath(state.externalId);
+    await mkdir(this.itemsDir, { recursive: true });
     try {
       await writeFile(filePath, JSON.stringify(state, null, 2), { encoding: 'utf-8', flag: 'wx' });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw new ItemAlreadyExistsError(input.externalId);
+        throw new ItemAlreadyExistsError(state.externalId);
       }
       throw err;
     }
-
-    return state;
   }
 
   /**
@@ -142,6 +194,7 @@ export class ItemStore {
       if (current === null) {
         throw new ItemNotFoundError(input.externalId);
       }
+      if (isReviewItem(current)) throw new ReviewItemNotAllowedError(input.externalId);
 
       // Throws WorkflowTransitionError if the transition is not in VALID_TRANSITIONS.
       // The file is NOT written until after this check — invalid transitions are a no-op.
@@ -175,6 +228,7 @@ export class ItemStore {
       if (current === null) {
         throw new ItemNotFoundError(input.externalId);
       }
+      if (isReviewItem(current)) throw new ReviewItemNotAllowedError(input.externalId);
 
       const idempotencyKey = input.idempotencyKey;
       if (
@@ -223,6 +277,7 @@ export class ItemStore {
       if (current === null) {
         throw new ItemNotFoundError(input.externalId);
       }
+      if (isReviewItem(current)) throw new ReviewItemNotAllowedError(input.externalId);
 
       if (current.currentStage !== input.fromStage) {
         throw new StageMismatchError(input.externalId, input.fromStage, current.currentStage);

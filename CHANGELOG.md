@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Reviews of PRs made outside the workflow (#174, part 2 of 3).** Adding the `helm:review` label to
+  an open PR of any registered code repo, or `POST /api/reviews` with its URL, makes Helm review it:
+  one findings-only pass per request, new head, new base or human decision, never two at once. Helm
+  keeps a review item per PR (`kind: 'review'`), with no tracker issue, stage change or push. A
+  request counts only for the label application it came from: whoever added the label needs write
+  permission, checked again before each pass and before approving. Forks, `helm/*` and `release/*`
+  branches are refused. A clean pass goes through the server-owned approval marker (#175). On these
+  PRs, `helm:accept-finding` and product-decision comments work for writers of the PR's repo. New
+  endpoint `GET /api/products/:slug/reviews`; `GET /api/products/:slug/items` leaves review items out
+  unless `?kind=all`. Workflow operations on a review item answer `409`.
 - **Findings-only review pass for PRs made outside the workflow (#174, part 1 of 3).** The
   orchestrator exports `runReviewItemPass`: it runs the internal reviewers, the external reviewer
   once (no deferral or outbox entry) and the adjudicator on a PR's exact `<base>...<head>` range,

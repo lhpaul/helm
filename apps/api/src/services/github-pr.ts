@@ -53,11 +53,17 @@ export function getPrimaryCodeRepo(product: Product): GitHubRepoRef {
   return parseGitHubRepoUrl(repo.url);
 }
 
-async function fetchGitHubResponse(url: string, token: string): Promise<Response> {
+type GitHubFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+async function fetchGitHubResponse(
+  url: string,
+  token: string,
+  fetchFn: GitHubFetch = (target, init) => fetch(target, init),
+): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), GITHUB_API_TIMEOUT_MS);
   try {
-    const res = await fetch(url, {
+    const res = await fetchFn(url, {
       headers: {
         accept: 'application/vnd.github+json',
         authorization: `Bearer ${token}`,
@@ -81,8 +87,8 @@ async function fetchGitHubResponse(url: string, token: string): Promise<Response
   }
 }
 
-async function fetchGitHubJson<T>(url: string, token: string): Promise<T> {
-  const res = await fetchGitHubResponse(url, token);
+async function fetchGitHubJson<T>(url: string, token: string, fetchFn?: GitHubFetch): Promise<T> {
+  const res = await fetchGitHubResponse(url, token, fetchFn);
   return (await res.json()) as T;
 }
 
@@ -162,15 +168,34 @@ export async function listPrIssueComments(input: {
   return all;
 }
 
+/** A login's permission on any repo. GitHub reports `maintain` as `write` and `triage` as `read`. */
+export async function getRepoPermission(input: {
+  repo: GitHubRepoRef;
+  login: string;
+  githubToken: string;
+  fetchFn?: GitHubFetch;
+}): Promise<string> {
+  const { owner, repo } = input.repo;
+  const { permission } = await fetchGitHubJson<{ permission?: string }>(
+    `https://api.github.com/repos/${owner}/${repo}/collaborators/${encodeURIComponent(input.login)}/permission`,
+    input.githubToken,
+    input.fetchFn,
+  );
+  return permission ?? '';
+}
+
+export function isWritePermission(permission: string): boolean {
+  return ['admin', 'maintain', 'write'].includes(permission);
+}
+
+/** {@link getRepoPermission} on the product's primary code repo. */
 export async function authorHasWriteAccess(input: {
   product: Product;
   login: string;
   githubToken: string;
 }): Promise<boolean> {
   const repo = getPrimaryCodeRepo(input.product);
-  const permission = await fetchGitHubJson<{ permission?: string }>(
-    `https://api.github.com/repos/${repo.owner}/${repo.repo}/collaborators/${input.login}/permission`,
-    input.githubToken,
+  return isWritePermission(
+    await getRepoPermission({ repo, login: input.login, githubToken: input.githubToken }),
   );
-  return ['admin', 'maintain', 'write'].includes(permission.permission ?? '');
 }

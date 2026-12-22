@@ -2,6 +2,7 @@ import { WorkflowTransitionError } from '@helm/workflow';
 import {
   ItemAlreadyExistsError,
   ItemNotFoundError,
+  ReviewItemNotAllowedError,
   StageMismatchError,
 } from '../services/errors.js';
 import { EXTERNAL_ID_REGEX } from '../services/types.js';
@@ -64,12 +65,13 @@ export function validateJobId(value: string): ValidationResult<string> {
 }
 
 /**
- * Maps a thrown error to a stable HTTP response. Recognises the four canonical
+ * Maps a thrown error to a stable HTTP response. Recognises the canonical
  * error classes (returning each error's own `.message`, byte-identical to the
  * strings the routes built by hand) plus the unknown → 500 catch-all:
  *
  *   - ItemNotFoundError      → 404
  *   - ItemAlreadyExistsError → 409
+ *   - ReviewItemNotAllowedError → 409
  *   - StageMismatchError     → 400
  *   - WorkflowTransitionError→ 422
  *   - Unknown                → 500 with a generic message (no error.message leak)
@@ -92,7 +94,7 @@ export function mapErrorToResponse(
   if (error instanceof ItemNotFoundError) {
     return { body: { ...extras, error: error.message }, status: 404 };
   }
-  if (error instanceof ItemAlreadyExistsError) {
+  if (error instanceof ItemAlreadyExistsError || error instanceof ReviewItemNotAllowedError) {
     return { body: { ...extras, error: error.message }, status: 409 };
   }
   if (error instanceof StageMismatchError) {

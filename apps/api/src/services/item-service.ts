@@ -4,7 +4,7 @@ import type { IssueTrackerAdapter } from '@helm/adapters';
 import { getIssueTrackerAdapter, getItemStore, getProductConfig } from './index.js';
 import { resolveNativeStateWrite } from './native-state-writeback.js';
 import { TRACKER_WRITE_TIMEOUT_MS, withTimeout } from '../lib/with-timeout.js';
-import type { ItemState } from './types.js';
+import { isReviewItem, type ItemState } from './types.js';
 
 /**
  * Transition + tracker-writeback service (ADR-033).
@@ -84,7 +84,7 @@ function ensureSubStagesOnce(adapter: IssueTrackerAdapter, config: IssueTracker)
 }
 
 /**
- * The single writeback choke point: pushes `stage` to the tracker for `externalId`.
+ * The single writeback choke point: pushes the item's stage to the tracker.
  *
  * Best-effort by contract — never throws. Anti-echo short-circuits
  * tracker-originated transitions. The store remains the source of truth, so a
@@ -96,11 +96,10 @@ function ensureSubStagesOnce(adapter: IssueTrackerAdapter, config: IssueTracker)
  * Each has its own try/timeout so a failure in one cannot block the other — the
  * label is the primary signal; the native state is a convenience mirror.
  */
-async function writebackStage(
-  externalId: string,
-  stage: WorkflowStage,
-  triggeredBy: string,
-): Promise<void> {
+async function writebackStage(item: ItemState, triggeredBy: string): Promise<void> {
+  // A review item has no tracker issue (ADR-048).
+  if (isReviewItem(item)) return;
+  const { externalId, currentStage: stage } = item;
   // Anti-echo: the tracker already has this change.
   if (isTrackerOriginated(triggeredBy)) return;
 
@@ -182,7 +181,7 @@ export async function transitionItem(input: {
 }): Promise<ItemState> {
   const store = await getItemStore(input.productSlug);
   const updated = await store.transition(input);
-  await writebackStage(updated.externalId, updated.currentStage, input.triggeredBy);
+  await writebackStage(updated, input.triggeredBy);
   // Defensive copy: callers own the result, not the store-built object.
   return { ...updated, history: [...updated.history] };
 }
@@ -218,7 +217,7 @@ export async function transitionItemIfCurrentStageResult(input: {
   const store = await getItemStore(input.productSlug);
   const { state: updated, applied } = await store.transitionIfCurrentStage(input);
   if (applied) {
-    await writebackStage(updated.externalId, updated.currentStage, input.triggeredBy);
+    await writebackStage(updated, input.triggeredBy);
   }
   return { item: { ...updated, history: [...updated.history] }, applied };
 }
@@ -238,7 +237,7 @@ export async function forceTransitionItem(input: {
 }): Promise<ItemState> {
   const store = await getItemStore(input.productSlug);
   const updated = await store.forceTransition(input);
-  await writebackStage(updated.externalId, updated.currentStage, input.triggeredBy);
+  await writebackStage(updated, input.triggeredBy);
   // Defensive copy: callers own the result, not the store-built object.
   return { ...updated, history: [...updated.history] };
 }
@@ -259,7 +258,7 @@ export async function createItem(input: {
 }): Promise<ItemState> {
   const store = await getItemStore(input.productSlug);
   const created = await store.create(input);
-  await writebackStage(created.externalId, created.currentStage, input.triggeredBy);
+  await writebackStage(created, input.triggeredBy);
   // Defensive copy: callers own the result, not the store-built object.
   return { ...created, history: [...created.history] };
 }

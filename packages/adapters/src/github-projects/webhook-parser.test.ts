@@ -325,6 +325,77 @@ describe('parseGitHubWebhook', () => {
       expect(result.type).toBe('unknown');
     });
 
+    describe('review requests (#174)', () => {
+      const repository = { name: 'tools', owner: { login: 'acme' } };
+      const pull_request = {
+        id: 1,
+        number: 7,
+        merged: false,
+        head: {
+          ref: 'fix/x',
+          sha: 'abc',
+          repo: { name: 'tools', owner: { login: 'acme' } },
+        },
+      };
+      const parse = (payload: Record<string, unknown>) =>
+        parseGitHubWebhook(ctx('pull_request', { repository, pull_request, ...payload }));
+
+      it.each([
+        ['labeled', 'pull_request_labeled'],
+        ['unlabeled', 'pull_request_unlabeled'],
+      ])('%s → %s', (action, type) => {
+        expect(
+          parse({ action, label: { name: 'helm:review' }, sender: { login: 'writer' } }),
+        ).toMatchObject({
+          type,
+          owner: 'acme',
+          repo: 'tools',
+          prNumber: 7,
+          headRef: 'fix/x',
+          label: 'helm:review',
+          senderLogin: 'writer',
+        });
+        expect(parse({ action }).type).toBe('unknown');
+      });
+
+      it('closed without merging → pull_request_closed; merged stays pull_request_merged', () => {
+        expect(parse({ action: 'closed' })).toMatchObject({
+          type: 'pull_request_closed',
+          owner: 'acme',
+          repo: 'tools',
+          prNumber: 7,
+          headRef: 'fix/x',
+        });
+        expect(
+          parse({ action: 'closed', pull_request: { ...pull_request, merged: true } }).type,
+        ).toBe('pull_request_merged');
+      });
+
+      it('edited → pull_request_synchronized only for a new base outside helm/', () => {
+        const changes = { base: { ref: { from: 'main' }, sha: { from: 'x' } } };
+        const updated = {
+          ...pull_request,
+          base: { ref: 'develop' },
+          updated_at: '2026-01-01T00:00:00Z',
+        };
+        expect(parse({ action: 'edited', changes, pull_request: updated })).toMatchObject({
+          type: 'pull_request_synchronized',
+          prNumber: 7,
+          newBaseRef: 'develop',
+          updatedAt: '2026-01-01T00:00:00Z',
+        });
+        expect(parse({ action: 'synchronize', pull_request: updated })).not.toHaveProperty(
+          'newBaseRef',
+        );
+        expect(parse({ action: 'edited', changes: { title: { from: 'x' } } }).type).toBe('unknown');
+        const helmBranch = {
+          ...pull_request,
+          head: { ...pull_request.head, ref: 'helm/impl/issue_1' },
+        };
+        expect(parse({ action: 'edited', changes, pull_request: helmBranch }).type).toBe('unknown');
+      });
+    });
+
     it('pull_request with missing pull_request field → unknown (no throw)', () => {
       const result = parseGitHubWebhook(ctx('pull_request', { action: 'closed' }));
       expect(result.type).toBe('unknown');

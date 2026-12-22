@@ -4,8 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WorkflowTransitionError } from '@helm/workflow';
-import { ItemAlreadyExistsError, ItemNotFoundError, StageMismatchError } from './errors.js';
+import {
+  ItemAlreadyExistsError,
+  ItemNotFoundError,
+  ReviewItemNotAllowedError,
+  StageMismatchError,
+} from './errors.js';
 import { ItemStore } from './item-store.js';
+import type { ReviewItemData } from './types.js';
 
 let itemsDir: string;
 let store: ItemStore;
@@ -774,5 +780,92 @@ describe('updateReviewLoopLedger', () => {
         triggeredBy: 'review-loop:cumulative-budget',
       }),
     ).rejects.toThrow(ItemNotFoundError);
+  });
+});
+
+describe('review items (#174)', () => {
+  const externalId = 'pr.acme.tools.7';
+  const review: ReviewItemData = {
+    owner: 'acme',
+    repo: 'tools',
+    prNumber: 7,
+    prUrl: 'https://github.com/acme/tools/pull/7',
+    status: 'active',
+    grant: null,
+    queued: null,
+    running: null,
+    lastPass: null,
+    lastSeenRange: null,
+    servedRequestKeys: [],
+    handledDeliveries: [],
+  };
+  const create = () =>
+    store.createReviewItem({ externalId, triggeredBy: 'webhook:review-label', review });
+
+  it('starts in code-review with its creation event, once', async () => {
+    await create();
+    expect(await store.get(externalId)).toMatchObject({
+      externalId,
+      productSlug: 'helm',
+      kind: 'review',
+      currentStage: 'code-review',
+      history: [{ fromStage: null, toStage: 'code-review', triggeredBy: 'webhook:review-label' }],
+      review,
+    });
+    await expect(create()).rejects.toThrow(ItemAlreadyExistsError);
+    await expect(
+      store.createReviewItem({ externalId: '../x', triggeredBy: 'api:reviews', review }),
+    ).rejects.toThrow();
+  });
+
+  it('never transitions', async () => {
+    await create();
+    const triggeredBy = 'test';
+    await expect(store.transition({ externalId, toStage: 'merged', triggeredBy })).rejects.toThrow(
+      ReviewItemNotAllowedError,
+    );
+    await expect(
+      store.transitionIfCurrentStage({
+        externalId,
+        fromStage: 'code-review',
+        toStage: 'merged',
+        triggeredBy,
+      }),
+    ).rejects.toThrow(ReviewItemNotAllowedError);
+    await expect(
+      store.forceTransition({
+        externalId,
+        fromStage: 'code-review',
+        toStage: 'plan-ready',
+        triggeredBy,
+      }),
+    ).rejects.toThrow(ReviewItemNotAllowedError);
+    expect((await store.get(externalId))!.history).toHaveLength(1);
+  });
+
+  it('saves the review block without losing a concurrent accept', async () => {
+    await create();
+    await Promise.all([
+      store.upsertAcceptedFinding({
+        externalId,
+        finding: {
+          fingerprint: 'f',
+          findingTitle: 'T',
+          severity: 'LOW',
+          rationale: 'r',
+          source: { provider: 'github', owner: 'o', repo: 'r', prNumber: 7, authorLogin: 'a' },
+        },
+        triggeredBy: 'test',
+      }),
+      store.saveReview(externalId, { ...review, status: 'ended' }),
+    ]);
+    const item = (await store.get(externalId))!;
+    expect(item.review!.status).toBe('ended');
+    expect(item.acceptedFindings).toHaveLength(1);
+  });
+
+  it('does not save a review block on a tracked item', async () => {
+    await store.create(BASE_INPUT);
+    await expect(store.saveReview('HLM-1', review)).rejects.toThrow(ItemNotFoundError);
   });
 });

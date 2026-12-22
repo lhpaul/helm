@@ -344,3 +344,17 @@ describe('backfillProductStages', () => {
     ).rejects.toThrow(/unsupported issue_tracker\.provider 'jira'/);
   });
 });
+
+describe('review items (#174)', () => {
+  it('are skipped', async () => {
+    const result = await backfillProductStages(ghProduct, 'cred', '/data', {
+      _adapter: adapter as unknown as IssueTrackerAdapter,
+      _listItems: async () => [
+        item('HLM-1', 'code-review'),
+        { ...item('pr.o.r.1', 'code-review'), kind: 'review' },
+      ],
+    });
+    expect(result.total).toBe(1);
+    expect(adapter.setSubStage.mock.calls.map(([id]) => id as string)).toEqual(['HLM-1']);
+  });
+});

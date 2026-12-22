@@ -64,10 +64,13 @@ export type NormalizedEvent =
       repo: string | null;
       prNumber: number | null;
       pullRequestId: number | null;
+      /** GitHub `updated_at` of the PR when the event was made. */
+      updatedAt?: string;
       timestamp: string;
     }
   /**
-   * A pull request head became available or changed (actions: opened/reopened/synchronize).
+   * A pull request head became available or changed (actions: opened/reopened/synchronize),
+   * or its base changed on a non-`helm/` branch (action: edited, #174).
    * headRef is the PR source branch (e.g. `helm/impl/LEA-192`).
    */
   | {
@@ -85,10 +88,15 @@ export type NormalizedEvent =
       senderLogin: string | null;
       /** Head before the push; only real `synchronize` events carry it. */
       before?: string;
+      /** Base branch after a re-target; only that event carries it. */
+      newBaseRef?: string;
+      /** GitHub `updated_at` of the PR when the event was made. */
+      updatedAt?: string;
       timestamp: string;
     }
   | {
-      type: 'pull_request_labeled';
+      /** A label was added to or removed from a pull request. */
+      type: 'pull_request_labeled' | 'pull_request_unlabeled';
       owner: string;
       repo: string;
       prNumber: number;
@@ -98,6 +106,19 @@ export type NormalizedEvent =
       headSha?: string;
       label: string;
       senderLogin: string | null;
+      /** GitHub `updated_at` of the PR when the event was made. */
+      updatedAt?: string;
+      timestamp: string;
+    }
+  /** A pull request was closed without merging (#174). */
+  | {
+      type: 'pull_request_closed';
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headRef: string;
+      /** GitHub `updated_at` of the PR when the event was made. */
+      updatedAt?: string;
       timestamp: string;
     }
   | {

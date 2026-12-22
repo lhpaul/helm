@@ -6,7 +6,7 @@ import { TRACKER_WRITE_TIMEOUT_MS, withTimeout } from '../lib/with-timeout.js';
 import { ItemStore } from './item-store.js';
 import { migrateLegacyItems } from './item-store-migration.js';
 import { resolveNativeStateWrite } from './native-state-writeback.js';
-import type { ItemState } from './types.js';
+import { isReviewItem, type ItemState } from './types.js';
 
 /**
  * One-shot tracker reconciliation (ADR-033).
@@ -108,7 +108,8 @@ export async function backfillProductStages(
   // the store. Scope to THIS product's items so a multi-product instance never
   // pushes another product's items onto this product's tracker.
   const allItems = await listItems();
-  const items = allItems.filter((it) => it.productSlug === slug);
+  // Review items have no tracker issue (ADR-048).
+  const items = allItems.filter((it) => it.productSlug === slug && !isReviewItem(it));
 
   // Ensure the stage map exists once before any setSubStage. A failure here is
   // fatal to the run (GitHub setSubStage would throw for every item), so it

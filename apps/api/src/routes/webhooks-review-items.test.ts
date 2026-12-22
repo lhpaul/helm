@@ -154,6 +154,31 @@ describe('events on a PR with a review item', () => {
     expect(world.github.ready()).toBe(true);
   });
 
+  it('a push GitHub does not show yet is retried, with the approval taken back', async () => {
+    await reviewed();
+    expect(world.github.ready()).toBe(true);
+    const payload = {
+      before: sha('a'),
+      after: sha('b'),
+      pull_request: {
+        id: 1,
+        number: 7,
+        merged: false,
+        head: { ref: 'fix/parser', sha: sha('b'), repo: repository },
+      },
+    };
+    expect((await pullEvent('synchronize', payload, 'push')).status).toBe(503);
+    await world.idle();
+    expect(world.github.ready()).toBe(false);
+    expect((await world.item())!.review.handledDeliveries).not.toContain('push');
+
+    world.github.push(sha('b'));
+    expect((await pullEvent('synchronize', payload, 'push')).status).toBe(200);
+    await world.idle();
+    expect(world.passes.map((pass) => pass.pr.headSha)).toEqual([sha('a'), sha('b')]);
+    expect(world.github.ready()).toBe(true);
+  });
+
   it('a new base queues a pass', async () => {
     await reviewed();
     Object.assign(world.github.pull, { baseRef: 'develop', baseSha: sha('1') });

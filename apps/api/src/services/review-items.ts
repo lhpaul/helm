@@ -515,6 +515,11 @@ export class ReviewItemService {
         await this.sleep(delay);
         pr = await this.github.getPullRequestState(key.owner, key.repo, key.prNumber);
       }
+      // Still the head from before the push: acting on it would take the event
+      // as handled and leave an approval for a head that is already replaced.
+      if (trigger.kind === 'push' && lags(pr)) {
+        throw new GitHubReviewError('The pushed head is not visible yet');
+      }
       return pr;
     } catch (err) {
       logFailure('pull request read', err);

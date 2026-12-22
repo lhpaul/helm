@@ -137,7 +137,7 @@ Para reducir round-trips humanos en cada bloque de sesión, Claude Code tiene au
 - Aplicar fixes de CodeRabbit que caen en categorías ya catched antes (path traversal en inputs externos, info leak de paths/tokens en error responses, race conditions en singletons o init, validación estricta con Zod `.strict()`, sanitización de inputs). Si el fix es claramente uno de estos patrones, aplicalo y commitea con `fix(...)` + "Addresses CodeRabbit review comment on PR #N".
 - Cuando LH aprueba un hito de limpieza de PR/reviewer-loop, esa aprobación autoriza el ciclo completo sobre ese PR: inspeccionar threads accionables, aplicar fixes puntuales, commitear, pushear a la misma branch, pedir re-review, esperar checks, volver a leer threads y repetir hasta estado terminal.
 - Resolver manualmente threads de CodeRabbit/Bugbot/PR-Agent si el fix está presente en el `headRefOid` actual y existe evidencia local o CI. Si el finding es stale o false positive, dejar un comentario breve con la evidencia antes de resolverlo.
-- Ejecutar el reviewer local después de cada push y verificar evidencia del head actual (ver "Reviewer loop básico" abajo).
+- Pedir la review de Helm con `helm:review`, o ejecutar el reviewer local después de cada push si la instancia no está disponible, y verificar evidencia del head actual (ver "Reviewer loop básico" abajo).
 - Mergear el PR con `gh pr merge N --merge --delete-branch` después de:
   1. Confirmar que tests, build y lint están verdes localmente.
   2. Confirmar que el registro de aprobación de Helm aprueba el head que se va a mergear (ver "Registro de aprobación" abajo). `RESULT=clean` del reviewer local ya no cumple esta condición.
@@ -160,7 +160,7 @@ El agente Helm Dev (sesiones `devsession` del proyecto `helm`, desde su clon apa
 
 La condición 2 es el registro de aprobación de Helm para el head que se mergea; un `RESULT=clean` observado por el agente no la reemplaza. Mergear fijando ese head: `gh pr merge N --merge --delete-branch --match-head-commit <reviewedSha>`.
 
-Hasta que se publique #174, el review loop de Helm no maneja los PRs `feature/*` y `fix/*` que abre Helm Dev, así que no tienen registro y la condición 2 no se puede cumplir: **cada merge de esos PRs se escala a LH**.
+Los PRs `feature/*` y `fix/*` que abre Helm Dev solo tienen registro si se pidió su review con `helm:review` (#174) a una instancia de Helm que ya lo soporta (ver "Reviewer loop básico" abajo). Sin registro la condición 2 no se puede cumplir: **el merge se escala a LH**.
 
 Debe escalar a LH (no mergear) si el PR:
 
@@ -173,7 +173,28 @@ Debe escalar a LH (no mergear) si el PR:
 
 Nunca force-push, nunca tocar ramas/PRs ajenos. Helm AF se actualiza solo a mano por LH.
 
-### Reviewer loop básico para local AI reviewer
+### Reviewer loop básico
+
+Para un PR hecho fuera del workflow de Helm (`feature/*`, `fix/*`), pedí la review
+a la instancia de Helm con el label `helm:review` (#174):
+
+```bash
+gh pr edit N --add-label helm:review
+```
+
+- La cuenta que pone el label necesita permiso de escritura en el repo. Helm
+  revisa el head actual y cada push posterior mientras el label siga puesto.
+- Helm solo comenta los hallazgos: no pushea ni mergea. Aplicá los fixes puntuales
+  dentro del alcance aprobado, commit y push; el push pide la siguiente pasada.
+- La señal terminal es el registro de aprobación del head actual (ver "Registro de
+  aprobación"), no el comentario ni el label.
+- Reglas del label, PRs rechazados y cómo repetir o cancelar:
+  [docs/review-labels.md](docs/review-labels.md#label-helmreview).
+
+#### Fallback: reviewer local manual
+
+Usalo cuando la instancia de Helm no esté disponible o todavía no soporte
+`helm:review`. Su resultado no aprueba el PR: sin registro, el merge se escala a LH.
 
 Después de cada push, ejecutá el companion de ADF instalado en `PATH` desde el
 checkout del PR (requiere `codex`, login activo, `gh`, `jq` y `REVIEW.md`):

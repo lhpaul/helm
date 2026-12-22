@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Reviews in the dashboard (#174, part 3 of 3).** Each product has a "Reviews" tab next to the
+  board. It lists the PRs reviewed on request with their link, last outcome, last reviewed commit and
+  usage; each one has a page with its approval and passes. The board leaves them out.
+  `scripts/ensure-review-labels.sh` also creates `helm:review`. `AGENT.md`, `docs/review-labels.md`
+  and `docs/local-dev.md` explain how to request a review, who may do it and the two endpoints; the
+  manual local reviewer stays as a fallback.
 - **Reviews of PRs made outside the workflow (#174, part 2 of 3).** Adding the `helm:review` label to
   an open PR of any registered code repo, or `POST /api/reviews` with its URL, makes Helm review it:
   one findings-only pass per request, new head, new base or human decision, never two at once. Helm
@@ -55,8 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `AGENT.md`: agents report a PR as ready for human review only from Helm's approval record for its
   current head, and that record replaces the agent-observed `RESULT=clean` as Helm Dev's merge
-  condition. Until #174 ships, Helm Dev's own PRs have no record and their merges go to the owner
-  (#175).
+  condition (#175). PRs made outside the workflow get a record only when `helm:review` requests their
+  review (#174); without one, their merges go to the owner.
 - Approval is stricter than the loop's job status: only a clean verdict on the current PR head
   passes. An external reviewer whose blockers are all suppressed (accepted or known false positive)
   counts as clean. A head left unreviewed by the code-reviewer's last mechanical push gets a new

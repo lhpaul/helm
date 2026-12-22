@@ -2,6 +2,8 @@ import { useCallback } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router-dom';
 import { Kanban } from './views/Kanban.js';
 import { ItemDetail } from './views/ItemDetail.js';
+import { Reviews } from './views/Reviews.js';
+import { ReviewDetail } from './views/ReviewDetail.js';
 import { api } from './lib/api.js';
 import { usePolling } from './hooks/usePolling.js';
 
@@ -83,6 +85,8 @@ export default function App() {
         <Route path="/products" element={<ProductsRedirect />} />
         <Route path="/products/:slug" element={<Kanban />} />
         <Route path="/products/:slug/items/:externalId" element={<ItemDetail />} />
+        <Route path="/products/:slug/reviews" element={<Reviews />} />
+        <Route path="/products/:slug/reviews/:externalId" element={<ReviewDetail />} />
 
         {/* Backward-compat redirects */}
         <Route path="/" element={<ProductsRedirect />} />

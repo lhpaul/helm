@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ensure the GitHub labels required by the review merge gate exist (#128).
+# Ensure the GitHub labels used by Helm's reviews exist (#128, #174).
 # Creates missing labels only; never edits, renames or deletes existing ones.
 # Usage:
 #   ./scripts/ensure-review-labels.sh [--repo owner/name] [--dry-run]
@@ -11,6 +11,7 @@ DRY_RUN=0
 # Required labels: name|color|description
 REQUIRED_LABELS=(
   "ready-for-human-review|0e8a16|Reviewer loop clean at current head; awaiting human/Helm Dev merge"
+  "helm:review|1d76db|Ask Helm to review this PR (needs write permission); remove it to stop"
 )
 
 while [[ $# -gt 0 ]]; do

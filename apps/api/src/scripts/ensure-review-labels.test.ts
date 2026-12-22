@@ -47,8 +47,16 @@ exit 0
     expect(r.calls).toContain('label create ready-for-human-review --repo lhpaul/helm');
   });
 
-  it('is a no-op when the label already exists', () => {
+  it('creates only the review request label when the gate label exists', () => {
     const r = run('bug\nready-for-human-review\n');
+    expect(r.status).toBe(0);
+    expect(r.calls).toContain('label create helm:review --repo lhpaul/helm');
+    expect(r.calls).not.toContain('label create ready-for-human-review');
+    expect(r.stdout).toContain('created: helm:review');
+  });
+
+  it('is a no-op when the label already exists', () => {
+    const r = run('bug\nready-for-human-review\nhelm:review\n');
     expect(r.status).toBe(0);
     expect(r.calls).not.toContain('label create');
     expect(r.stdout).toContain('ok: ready-for-human-review exists');

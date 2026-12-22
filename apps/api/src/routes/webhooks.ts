@@ -468,6 +468,7 @@ webhooksRouter.post('/webhooks/github', async (c) => {
           kind: 'label',
           senderLogin: event.senderLogin,
           deliveryId,
+          updatedAt: event.updatedAt,
         }))
       ) {
         return c.json({ error: 'Temporary failure processing the review request' }, 503);
@@ -484,7 +485,7 @@ webhooksRouter.post('/webhooks/github', async (c) => {
       return c.json({ processed: true });
     }
     const kind = event.type === 'pull_request_unlabeled' ? 'unlabeled' : 'closed';
-    if (!(await tryReconcileReviewItem(event, { kind, deliveryId }))) {
+    if (!(await tryReconcileReviewItem(event, { kind, deliveryId, updatedAt: event.updatedAt }))) {
       return c.json({ error: 'Temporary failure updating the review item' }, 503);
     }
   } else if (event.type === 'pull_request_synchronized') {
@@ -494,7 +495,9 @@ webhooksRouter.post('/webhooks/github', async (c) => {
         kind: 'push',
         before: event.before,
         after: event.before ? event.headSha : undefined,
+        newBaseRef: event.newBaseRef,
         deliveryId,
+        updatedAt: event.updatedAt,
       } as const;
       if (!(await tryReconcileReviewItem(event, trigger))) {
         return c.json({ error: 'Temporary failure updating the review item' }, 503);
@@ -932,7 +935,11 @@ webhooksRouter.post('/webhooks/github', async (c) => {
     }
     if (
       !parseArtifactBranch(event.headRef) &&
-      !(await tryReconcileReviewItem(event, { kind: 'closed', deliveryId }))
+      !(await tryReconcileReviewItem(event, {
+        kind: 'closed',
+        deliveryId,
+        updatedAt: event.updatedAt,
+      }))
     ) {
       return c.json({ error: 'Temporary failure updating the review item' }, 503);
     }

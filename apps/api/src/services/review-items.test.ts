@@ -191,6 +191,28 @@ describe('requests', () => {
   });
 });
 
+describe('stale GitHub answers', () => {
+  const at = (ms: number) => new Date(Date.parse(world.github.pull.updatedAt) + ms).toISOString();
+
+  it('never acts on a PR older than the event', async () => {
+    await reviewed();
+    const result = await world.handle({ kind: 'push', updatedAt: at(1000) });
+    expect(result).toEqual({ status: 'unavailable', notFound: false });
+  });
+
+  it('trusts a PR updated after a late event', async () => {
+    await reviewed();
+    // Closed and reopened, re-labeled, or re-targeted twice: the present counts.
+    for (const kind of ['closed', 'unlabeled'] as const) {
+      expect(await world.handle({ kind, updatedAt: at(-1000) })).toMatchObject({ status: 'ok' });
+    }
+    await world.handle({ kind: 'push', newBaseRef: 'old', updatedAt: at(-1000) });
+    await world.idle();
+    expect(world.github.ready()).toBe(true);
+    expect(world.passes).toHaveLength(1);
+  });
+});
+
 describe('eligibility', () => {
   it.each([
     ['a fork', { headRepo: 'someone/tools' }, 'fork_head', 1],

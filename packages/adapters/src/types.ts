@@ -64,6 +64,8 @@ export type NormalizedEvent =
       repo: string | null;
       prNumber: number | null;
       pullRequestId: number | null;
+      /** GitHub `updated_at` of the PR when the event was made. */
+      updatedAt?: string;
       timestamp: string;
     }
   /**
@@ -86,6 +88,10 @@ export type NormalizedEvent =
       senderLogin: string | null;
       /** Head before the push; only real `synchronize` events carry it. */
       before?: string;
+      /** Base branch after a re-target; only that event carries it. */
+      newBaseRef?: string;
+      /** GitHub `updated_at` of the PR when the event was made. */
+      updatedAt?: string;
       timestamp: string;
     }
   | {
@@ -100,6 +106,8 @@ export type NormalizedEvent =
       headSha?: string;
       label: string;
       senderLogin: string | null;
+      /** GitHub `updated_at` of the PR when the event was made. */
+      updatedAt?: string;
       timestamp: string;
     }
   /** A pull request was closed without merging (#174). */
@@ -109,6 +117,8 @@ export type NormalizedEvent =
       repo: string;
       prNumber: number;
       headRef: string;
+      /** GitHub `updated_at` of the PR when the event was made. */
+      updatedAt?: string;
       timestamp: string;
     }
   | {

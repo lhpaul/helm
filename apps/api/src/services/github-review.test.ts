@@ -143,6 +143,7 @@ describe('getPullRequestState', () => {
     head: { ref: 'fix/x', sha: 'a', repo: { full_name: 'o/r' } },
     base: { ref: 'main', sha: 'b', repo: { full_name: 'o/r' } },
     labels: [{ name: 'helm:review' }],
+    updated_at: '2026-01-01T00:00:00Z',
   };
 
   it('returns head, base and labels; a deleted head repo is null', async () => {

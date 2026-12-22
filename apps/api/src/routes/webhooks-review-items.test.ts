@@ -79,6 +79,8 @@ function pullEvent(action: string, extra: Record<string, unknown> = {}, delivery
         number: 7,
         merged: false,
         head: { ref: pull.headRef, sha: pull.headSha, repo: repository },
+        base: { ref: pull.baseRef },
+        updated_at: world.github.announcedAt(action),
       },
       ...extra,
     },
@@ -178,6 +180,43 @@ describe('events on a PR with a review item', () => {
     expect(world.passes.map((pass) => pass.pr.headSha)).toEqual([sha('a'), sha('b')]);
     expect(world.github.ready()).toBe(true);
   });
+
+  it('a new base GitHub does not show yet is retried', async () => {
+    await reviewed();
+    const { pull } = world.github;
+    const payload = {
+      changes: { base: { ref: { from: 'main' } } },
+      pull_request: {
+        id: 1,
+        number: 7,
+        merged: false,
+        head: { ref: pull.headRef, sha: pull.headSha, repo: repository },
+        base: { ref: 'develop' },
+        updated_at: pull.updatedAt,
+      },
+    };
+    expect((await pullEvent('edited', payload, 'base')).status).toBe(503);
+    await world.idle();
+    expect(world.github.ready()).toBe(false);
+    Object.assign(pull, { baseRef: 'develop', baseSha: sha('1') });
+    expect((await pullEvent('edited', payload, 'base')).status).toBe(200);
+    await world.idle();
+    expect(world.passes.map((pass) => pass.pr.baseRef)).toEqual(['main', 'develop']);
+  });
+
+  it.each(['unlabeled', 'closed'])(
+    '%s takes the approval back even if GitHub lags',
+    async (action) => {
+      await reviewed();
+      expect((await pullEvent(action, label(), 'lag')).status).toBe(503);
+      await world.idle();
+      expect(world.github.ready()).toBe(false);
+      if (action === 'closed') world.github.pull.open = false;
+      else world.github.removeLabel('writer');
+      expect((await pullEvent(action, label(), 'lag')).status).toBe(200);
+      expect((await world.item())!.review.grant).toBeNull();
+    },
+  );
 
   it('a new base queues a pass', async () => {
     await reviewed();

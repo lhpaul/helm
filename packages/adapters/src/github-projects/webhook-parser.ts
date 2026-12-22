@@ -51,6 +51,8 @@ const PullRequestWebhookSchema = z.object({
     id: z.number().int().positive().optional(),
     number: z.number().int().positive().optional(),
     merged: z.boolean(),
+    updated_at: z.string().optional(),
+    base: z.object({ ref: z.string() }).optional(),
     head: z.object({
       ref: z.string(),
       sha: z.string().optional(),
@@ -459,6 +461,7 @@ export function parseGitHubWebhook(
       const parsed = PullRequestWebhookSchema.safeParse(payload);
       if (!parsed.success) return { type: 'unknown', raw: rawEvent };
       const { action, pull_request: pr } = parsed.data;
+      const updatedAt = pr.updated_at ? { updatedAt: pr.updated_at } : {};
       if (action === 'closed' && pr.merged === true) {
         if (pr.id === undefined) return { type: 'unknown', raw: rawEvent };
         return {
@@ -468,6 +471,7 @@ export function parseGitHubWebhook(
           repo: parsed.data.repository?.name ?? null,
           prNumber: pr.number ?? null,
           pullRequestId: pr.id ?? null,
+          ...updatedAt,
           timestamp,
         };
       }
@@ -492,6 +496,8 @@ export function parseGitHubWebhook(
           headSha: pr.head.sha,
           senderLogin: parsed.data.sender?.login ?? null,
           ...(action === 'synchronize' && parsed.data.before ? { before: parsed.data.before } : {}),
+          ...(retargeted && pr.base ? { newBaseRef: pr.base.ref } : {}),
+          ...updatedAt,
           timestamp,
         };
       }
@@ -503,6 +509,7 @@ export function parseGitHubWebhook(
           repo: repository.name,
           prNumber: pr.number,
           headRef: pr.head.ref,
+          ...updatedAt,
           timestamp,
         };
       }
@@ -523,6 +530,7 @@ export function parseGitHubWebhook(
           headSha: pr.head.sha,
           label: parsed.data.label.name,
           senderLogin: parsed.data.sender?.login ?? null,
+          ...updatedAt,
           timestamp,
         };
       }

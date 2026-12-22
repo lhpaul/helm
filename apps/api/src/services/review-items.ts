@@ -52,13 +52,18 @@ const API_ECHO_TTL_MS = 10 * 60_000;
 /** GitHub's API can lag behind the webhook it just sent. */
 const LAG_RETRY_DELAYS_MS = [1_000, 2_000];
 
+type WebhookSource = {
+  deliveryId?: string;
+  /** The PR's `updated_at` in the payload: an older API answer is stale. */
+  updatedAt?: string;
+};
+
 export type ReviewTrigger =
-  | { kind: 'label'; senderLogin: string | null; deliveryId?: string }
-  | { kind: 'api' }
+  | ({ kind: 'label'; senderLogin: string | null } & WebhookSource)
+  | ({ kind: 'push'; before?: string; after?: string; newBaseRef?: string } & WebhookSource)
+  | ({ kind: 'unlabeled' | 'closed' | 'echo' } & WebhookSource)
   | { kind: 'decision'; id: string; recordedAt: string; deliveryId?: string }
-  | { kind: 'push'; before?: string; after?: string; deliveryId?: string }
-  | { kind: 'unlabeled' | 'closed'; deliveryId?: string }
-  | { kind: 'job-ended' | 'sweep' };
+  | { kind: 'api' | 'job-ended' | 'sweep' };
 
 export type ReviewRefusal =
   | 'pull_request_closed'
@@ -129,6 +134,33 @@ const sameRange = (a: ReviewRange, b: ReviewRange): boolean =>
 
 const hasReviewLabel = (pr: PullRequestState): boolean =>
   pr.labels.some((label) => label.toLowerCase() === REVIEW_LABEL);
+
+/**
+ * Whether the API answer predates the event. A PR updated after the event may
+ * contradict it: the event is then the late one, and the current state counts.
+ */
+function isStale(pr: PullRequestState, trigger: ReviewTrigger): boolean {
+  const updatedAt = 'updatedAt' in trigger ? trigger.updatedAt : undefined;
+  const age = updatedAt ? Date.parse(pr.updatedAt) - Date.parse(updatedAt) : 0;
+  if (age < 0) return true;
+  if (trigger.kind === 'push' && trigger.after) {
+    // Any other update also moves `updatedAt`, so the old head is never trusted.
+    if (pr.headSha === trigger.before && pr.headSha !== trigger.after) return true;
+  }
+  if (age > 0) return false;
+  switch (trigger.kind) {
+    case 'label':
+      return pr.open && !hasReviewLabel(pr);
+    case 'unlabeled':
+      return pr.open && hasReviewLabel(pr);
+    case 'closed':
+      return pr.open;
+    case 'push':
+      return trigger.newBaseRef !== undefined && pr.baseRef !== trigger.newBaseRef;
+    default:
+      return false;
+  }
+}
 
 /** Why Helm must not run agents on this PR, whoever asks. */
 function ineligibility(
@@ -497,29 +529,24 @@ export class ReviewItemService {
     const login = await this.github.helmLogin().catch(() => null);
     if (!login || trigger.senderLogin?.toLowerCase() !== login.toLowerCase()) return trigger;
     this.echoes.delete(externalId);
-    return { kind: 'unlabeled', deliveryId: trigger.deliveryId };
+    return { kind: 'echo', deliveryId: trigger.deliveryId, updatedAt: trigger.updatedAt };
   }
 
-  /** Reads the PR, giving the API a moment to show what the event announced. */
+  /**
+   * Reads the PR, giving the API a moment to show what the event announced. If
+   * it still does not, this fails: acting on the old state would take the event
+   * as handled and could leave an approval that no longer holds.
+   */
   private async readPullRequest(key: PrKey, trigger: ReviewTrigger): Promise<PullRequestState> {
-    const lags = (pr: PullRequestState): boolean => {
-      if (trigger.kind === 'label') return pr.open && !hasReviewLabel(pr);
-      if (trigger.kind === 'closed') return pr.open;
-      if (trigger.kind !== 'push' || !trigger.after) return false;
-      return pr.headSha !== trigger.after && pr.headSha === trigger.before;
-    };
+    const read = () => this.github.getPullRequestState(key.owner, key.repo, key.prNumber);
     try {
-      let pr = await this.github.getPullRequestState(key.owner, key.repo, key.prNumber);
+      let pr = await read();
       for (const delay of LAG_RETRY_DELAYS_MS) {
-        if (!lags(pr)) break;
+        if (!isStale(pr, trigger)) return pr;
         await this.sleep(delay);
-        pr = await this.github.getPullRequestState(key.owner, key.repo, key.prNumber);
+        pr = await read();
       }
-      // Still the head from before the push: acting on it would take the event
-      // as handled and leave an approval for a head that is already replaced.
-      if (trigger.kind === 'push' && lags(pr)) {
-        throw new GitHubReviewError('The pushed head is not visible yet');
-      }
+      if (isStale(pr, trigger)) throw new GitHubReviewError('GitHub does not show the event yet');
       return pr;
     } catch (err) {
       logFailure('pull request read', err);

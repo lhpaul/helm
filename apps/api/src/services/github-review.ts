@@ -55,6 +55,7 @@ export type PullRequestState = {
   baseSha: string;
   baseRepo: string;
   labels: string[];
+  updatedAt: string;
 };
 
 /** One `labeled` or `unlabeled` issue event. */
@@ -334,6 +335,7 @@ export function createReviewGitHubClient(
         head?: { ref?: string; sha?: string; repo?: { full_name?: string } | null };
         base?: { ref?: string; sha?: string; repo?: { full_name?: string } | null };
         labels?: Array<{ name?: string }>;
+        updated_at?: string;
       } | null;
       const { head, base } = pr ?? {};
       if (
@@ -344,7 +346,8 @@ export function createReviewGitHubClient(
         !base?.ref ||
         !base.sha ||
         !base.repo?.full_name ||
-        !Array.isArray(pr.labels)
+        !Array.isArray(pr.labels) ||
+        !pr.updated_at
       ) {
         throw new GitHubReviewError('Pull request metadata is incomplete');
       }
@@ -361,6 +364,7 @@ export function createReviewGitHubClient(
         baseSha: base.sha,
         baseRepo: base.repo.full_name,
         labels: pr.labels.flatMap((label) => (label.name ? [label.name] : [])),
+        updatedAt: pr.updated_at,
       };
     },
 

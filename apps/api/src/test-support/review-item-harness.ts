@@ -70,6 +70,7 @@ function fakePullRequest() {
     baseSha: sha('0'),
     baseRepo: 'acme/tools',
     labels: [],
+    updatedAt: new Date(Date.UTC(2026, 0, 1)).toISOString(),
   };
   const events: LabelEvent[] = [];
   const permissions = new Map<string, string>([['writer', 'write']]);
@@ -79,14 +80,13 @@ function fakePullRequest() {
   let nextEventId = 100;
   base.heads.set(PR.prNumber, pull.headSha);
 
-  const record = (action: LabelEvent['action'], actor: string) => {
+  const touch = () => {
     nextEventId += 1;
-    events.push({
-      eventId: nextEventId,
-      action,
-      actor,
-      createdAt: new Date(Date.UTC(2026, 0, 1) + nextEventId * 1000).toISOString(),
-    });
+    pull.updatedAt = new Date(Date.UTC(2026, 0, 1) + nextEventId * 1000).toISOString();
+  };
+  const record = (action: LabelEvent['action'], actor: string) => {
+    touch();
+    events.push({ eventId: nextEventId, action, actor, createdAt: pull.updatedAt });
     return nextEventId;
   };
   const read = (kind: Read) => {
@@ -112,8 +112,14 @@ function fakePullRequest() {
       record('unlabeled', actor);
     },
     push(head: string): void {
+      touch();
       pull.headSha = head;
       base.heads.set(PR.prNumber, head);
+    },
+    /** `updated_at` in the payload of the last event of this kind. */
+    announcedAt(kind: string): string {
+      const action = kind === 'label' ? 'labeled' : kind;
+      return events.filter((event) => event.action === action).at(-1)?.createdAt ?? pull.updatedAt;
     },
     ready: () => base.labels.has(READY),
     refusals: () => [...base.comments.keys()].filter((key) => key.includes('review-refused')),
@@ -259,10 +265,14 @@ export async function createReviewWorld() {
     async running(count: number) {
       while (passes.length < count) await new Promise((resolve) => setTimeout(resolve, 1));
     },
-    handle: (trigger: ReviewTrigger) => service.handle(PR, trigger),
+    handle: (trigger: ReviewTrigger) =>
+      service.handle(PR, {
+        updatedAt: github.announcedAt(trigger.kind),
+        ...trigger,
+      } as ReviewTrigger),
     labeled(senderLogin = 'writer') {
       delivery += 1;
-      return service.handle(PR, { kind: 'label', senderLogin, deliveryId: `d-${delivery}` });
+      return world.handle({ kind: 'label', senderLogin, deliveryId: `d-${delivery}` });
     },
     async item(): Promise<ReviewItem | null> {
       return (await itemStore.get(EXTERNAL_ID)) as ReviewItem | null;

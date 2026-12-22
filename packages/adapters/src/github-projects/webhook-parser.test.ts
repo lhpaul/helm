@@ -373,10 +373,20 @@ describe('parseGitHubWebhook', () => {
 
       it('edited → pull_request_synchronized only for a new base outside helm/', () => {
         const changes = { base: { ref: { from: 'main' }, sha: { from: 'x' } } };
-        expect(parse({ action: 'edited', changes })).toMatchObject({
+        const updated = {
+          ...pull_request,
+          base: { ref: 'develop' },
+          updated_at: '2026-01-01T00:00:00Z',
+        };
+        expect(parse({ action: 'edited', changes, pull_request: updated })).toMatchObject({
           type: 'pull_request_synchronized',
           prNumber: 7,
+          newBaseRef: 'develop',
+          updatedAt: '2026-01-01T00:00:00Z',
         });
+        expect(parse({ action: 'synchronize', pull_request: updated })).not.toHaveProperty(
+          'newBaseRef',
+        );
         expect(parse({ action: 'edited', changes: { title: { from: 'x' } } }).type).toBe('unknown');
         const helmBranch = {
           ...pull_request,

@@ -3,6 +3,8 @@ import {
   REVIEW_LOOP_SUMMARY_MARKER,
   buildAdvisorySummaryRows,
   formatReviewLoopSummaryComment,
+  formatReviewItemSummaryComment,
+  SPEC_DEPENDENT_CHECKS_LINE,
 } from './summary.js';
 import type { ReviewApprovalVerdict } from './approval.js';
 import { builtInFalsePositiveEntries } from './false-positives.js';
@@ -119,5 +121,51 @@ describe('buildAdvisorySummaryRows', () => {
     ).toMatchObject({
       disposition: 'Rejected',
     });
+  });
+});
+
+describe('formatReviewItemSummaryComment (#174)', () => {
+  const HEAD = 'a'.repeat(40);
+  const BASE = 'b'.repeat(40);
+
+  it('names the reviewed SHA, range, outcome, blocking findings and the no-spec line', () => {
+    const body = formatReviewItemSummaryComment({
+      outcome: 'needs_fixes',
+      headSha: HEAD,
+      reviewedSha: HEAD,
+      baseRef: 'develop',
+      baseSha: BASE,
+      externalProvider: 'local-ai-reviewer',
+      blockingFindings: [
+        { source: 'security', severity: 'high', title: 'Token | leaked', path: 'src/a.ts' },
+      ],
+    });
+
+    expect(body.startsWith(REVIEW_LOOP_SUMMARY_MARKER)).toBe(true);
+    expect(body).toContain(`**Reviewed SHA:** \`${HEAD}\``);
+    expect(body).toContain(`\`${BASE}...${HEAD}\``);
+    expect(body).toContain('**Outcome:** needs_fixes');
+    expect(body).toContain('**External review:** local-ai-reviewer');
+    expect(body).toContain(SPEC_DEPENDENT_CHECKS_LINE);
+    expect(body).toContain('| security | **HIGH** | Token \\| leaked (`src/a.ts`) |');
+  });
+
+  it('lists the reasons for an unavailable outcome and marks an unconfirmed head', () => {
+    const body = formatReviewItemSummaryComment({
+      outcome: 'unavailable',
+      headSha: HEAD,
+      baseRef: 'develop',
+      baseSha: BASE,
+      blockingFindings: [],
+      unavailableReasons: ['The test reviewer timed out.'],
+      knowledgeUnavailable: true,
+    });
+
+    expect(body).toContain('(not confirmed)');
+    expect(body).toContain('### Why the review is unavailable');
+    expect(body).toContain('- The test reviewer timed out.');
+    expect(body).toContain('Knowledge context unavailable');
+    expect(body).toContain('### Blocking findings (0)');
+    expect(body).toContain('**External review:** none');
   });
 });

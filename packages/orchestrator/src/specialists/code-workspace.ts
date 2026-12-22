@@ -44,6 +44,11 @@ export type ProvisionWorkspaceOpts = {
   branchName?: string;
   /** GitHub personal access token (repo scope). */
   githubToken: string;
+  /**
+   * Deadline for the reviewer clone (#174). Unset keeps today's unbounded
+   * clone; a timeout fails provisioning and removes the workspace.
+   */
+  cloneTimeoutMs?: number;
 };
 
 export type ProvisionWorkspaceResult = {
@@ -363,9 +368,20 @@ export async function provisionReviewerWorkspace(
   // If the branch does not exist on the remote, git will fail with a clear
   // "Remote branch X not found in upstream origin" message.
   try {
-    await runGit(['clone', '--depth', '1', '--branch', branch, authenticatedUrl, workspacePath], {
-      cwd: tmpdir(),
-    });
+    const cloneArgs = [
+      'clone',
+      '--depth',
+      '1',
+      '--branch',
+      branch,
+      authenticatedUrl,
+      workspacePath,
+    ];
+    if (opts.cloneTimeoutMs) {
+      await runGitWithDeadline(runGit, cloneArgs, tmpdir(), opts.cloneTimeoutMs);
+    } else {
+      await runGit(cloneArgs, { cwd: tmpdir() });
+    }
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
     await rm(workspacePath, { recursive: true, force: true }).catch(() => {});
@@ -406,6 +422,121 @@ export async function provisionReviewerWorkspace(
   }
 
   return { workspacePath, branchName: branch, artifactsPath };
+}
+
+// ── fetchReviewBase (#174) ────────────────────────────────────────────────────
+
+export type FetchReviewBaseOpts = {
+  workspacePath: string;
+  codeRepo: CodeRepo;
+  githubToken: string;
+  /** The PR's base commit (`base.sha`). */
+  baseSha: string;
+  /** The commit the workspace was cloned at (the PR head). */
+  headSha: string;
+};
+
+/** Fetch depths tried in order until the base and head share a merge base. */
+export const REVIEW_BASE_FETCH_DEPTHS: readonly number[] = [50, 500, 5000];
+
+/** Clone deadline for review-item workspaces (#174): a stalled remote ends the pass unavailable. */
+export const REVIEW_ITEM_CLONE_TIMEOUT_MS = 300_000;
+
+/** Upper bound for one git step of `fetchReviewBase`: a stalled remote fails the base fetch. */
+export const REVIEW_BASE_GIT_TIMEOUT_MS = 120_000;
+
+/**
+ * Runs one git step with a deadline. `timeoutMs` kills the default runner's
+ * subprocess; the race also bounds injected runners that ignore it.
+ */
+async function runGitWithDeadline(
+  runGit: RunGit,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+): Promise<{ stdout: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      runGit(args, { cwd, timeoutMs }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`git ${args[0]} timed out after ${timeoutMs} ms`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const FULL_SHA_RE = /^[a-f\d]{40}$/;
+
+/**
+ * Brings a PR's base commit into a shallow reviewer clone, so reviewers can
+ * diff the exact range `<baseSha>...<headSha>` (#174, review items).
+ *
+ * Fetches the base and head commits at increasing depths until
+ * `git merge-base` finds a common ancestor. The authenticated URL is passed
+ * only on the command line and `--no-write-fetch-head` keeps it out of
+ * `.git/FETCH_HEAD`, so the token never lands on disk in the workspace.
+ *
+ * @throws when the SHAs are malformed, a fetch fails, or no merge base exists
+ *         within the deepest fetch. Token is always sanitized from errors.
+ */
+export async function fetchReviewBase(
+  opts: FetchReviewBaseOpts,
+  runGit: RunGit = defaultRunGit,
+  timeoutMs: number = REVIEW_BASE_GIT_TIMEOUT_MS,
+): Promise<void> {
+  const { workspacePath, codeRepo, githubToken, baseSha, headSha } = opts;
+  if (!FULL_SHA_RE.test(baseSha) || !FULL_SHA_RE.test(headSha)) {
+    throw new Error('[code-workspace] fetchReviewBase needs full base and head SHAs');
+  }
+  const parsed = parseGitHubRepoUrl(codeRepo.url);
+  if (!parsed) {
+    throw new Error(`[code-workspace] Cannot parse code repo URL: ${codeRepo.url}`);
+  }
+  const authenticatedUrl = buildAuthenticatedUrl(parsed.owner, parsed.repo, githubToken);
+
+  for (const depth of REVIEW_BASE_FETCH_DEPTHS) {
+    try {
+      await runGitWithDeadline(
+        runGit,
+        [
+          'fetch',
+          '--no-tags',
+          '--no-write-fetch-head',
+          `--depth=${depth}`,
+          authenticatedUrl,
+          baseSha,
+          headSha,
+        ],
+        workspacePath,
+        timeoutMs,
+      );
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `[code-workspace] Failed to fetch the PR base ${baseSha.slice(0, 7)}: ${sanitizeToken(raw, githubToken)}`,
+      );
+    }
+    try {
+      const { stdout } = await runGitWithDeadline(
+        runGit,
+        ['merge-base', baseSha, headSha],
+        workspacePath,
+        timeoutMs,
+      );
+      if (FULL_SHA_RE.test(stdout.trim())) return;
+    } catch {
+      // No merge base at this depth yet: deepen and retry.
+    }
+  }
+  throw new Error(
+    `[code-workspace] No merge base between ${baseSha.slice(0, 7)} and ${headSha.slice(0, 7)} within depth ${REVIEW_BASE_FETCH_DEPTHS.at(-1)}`,
+  );
 }
 
 // ── openCodePR ────────────────────────────────────────────────────────────────

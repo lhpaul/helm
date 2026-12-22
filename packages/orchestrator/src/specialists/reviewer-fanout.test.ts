@@ -1331,3 +1331,143 @@ describe('fanoutReviewers — approval evidence (#175)', () => {
     expect(result.reviewerResults.every((r) => r.timedOut)).toBe(true);
   });
 });
+
+// ── Findings-only review items (#174) ─────────────────────────────────────────
+
+describe('findings-only review items (#174)', () => {
+  const HEAD = 'a'.repeat(40);
+  const BASE = 'b'.repeat(40);
+  const prContext = {
+    title: 'Fix a crash',
+    body: 'Fixes the crash on empty input.',
+    baseRef: 'develop',
+    baseSha: BASE,
+    headSha: HEAD,
+    knowledge: { unavailable: false },
+  };
+
+  const gitFake = (opts: { mergeBase?: boolean } = {}) => {
+    const calls: string[][] = [];
+    const runGit: RunGit = vi.fn().mockImplementation(async (args: string[]) => {
+      calls.push([...args]);
+      if (args[0] === 'clone')
+        await mkdir(join(args[args.length - 1]!, '.git'), { recursive: true });
+      if (args[0] === 'rev-parse') return { stdout: `${HEAD}\n` };
+      if (args[0] === 'merge-base') {
+        if (opts.mergeBase === false) throw new Error('no merge base');
+        return { stdout: `${BASE}\n` };
+      }
+      if (args[0] === 'status') return { stdout: ' M src/a.ts\n' };
+      return { stdout: '' };
+    });
+    return { runGit, calls };
+  };
+
+  it('handleReviewerResult with pushPatches false never commits or pushes the code reviewer workspace', async () => {
+    const workspacePath = join(tmpdir(), `test-findings-only-${randomUUID()}`);
+    await mkdir(workspacePath, { recursive: true });
+    try {
+      await writeReviewArtifact(
+        workspacePath,
+        'code',
+        '# Code Review: x\n\n## Summary\nOk.\n\n## Status\nAPPROVED',
+      );
+      const { runGit, calls } = gitFake();
+
+      const result = await handleReviewerResult(
+        'code',
+        'x',
+        { status: 'done', finalOutput: 'ok', totalCostUsd: 0.01, durationMs: 1 },
+        workspacePath,
+        PR_URL,
+        'test-token',
+        makeCodeRepo(),
+        makeMockRunGh(),
+        runGit,
+        undefined,
+        undefined,
+        undefined,
+        false,
+      );
+
+      expect(result.status).toBe('done');
+      expect(result.commentPosted).toBe(true);
+      expect(calls).toEqual([]);
+    } finally {
+      await rm(workspacePath, { recursive: true, force: true }).catch(() => {});
+      await rm(artifactsDirFor(workspacePath), { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('buildReviewerParams keeps the tracked-item prompt when no review-item options are passed', () => {
+    const code = buildReviewerParams('code', 'HLM-1', makeProduct(), '/ws', PR_URL).prompt;
+    const test = buildReviewerParams('test', 'HLM-1', makeProduct(), '/ws', PR_URL).prompt;
+
+    expect(code).toContain('The orchestrator will commit and push');
+    expect(code).toContain('git diff origin/main...HEAD');
+    expect(code).not.toContain('Pull request under review');
+    expect(test).toContain('cite the acceptance criterion');
+  });
+
+  it('buildReviewerParams with prContext and pushPatches false: findings-only, exact range, PR data', () => {
+    const options = { pushPatches: false, prContext };
+    const code = buildReviewerParams('code', 'x', makeProduct(), '/ws', PR_URL, undefined, options);
+    const test = buildReviewerParams('test', 'x', makeProduct(), '/ws', PR_URL, undefined, options);
+
+    expect(code.prompt).toContain('**Findings-only review:**');
+    expect(code.prompt).not.toContain('The orchestrator will commit and push');
+    expect(code.prompt).toContain(`git diff ${BASE}...${HEAD}`);
+    expect(code.prompt).not.toContain('git diff origin/main...HEAD');
+    expect(code.prompt).toContain('"title": "Fix a crash"');
+    expect(test.prompt).toContain(
+      'Tie every finding to behaviour the PR description or the diff states',
+    );
+    expect(test.prompt).not.toContain('cite the acceptance criterion');
+  });
+
+  it('fanoutReviewers with prContext skips the spec fetch and fetches the base before spawning', async () => {
+    const { runGit, calls } = gitFake();
+    const runtime = makeMockRuntime();
+    const fetchFn = makeMockFetchFn('# spec');
+
+    const result = await fanoutReviewers(
+      'x',
+      makeProduct(),
+      PR_URL,
+      'test-token',
+      runtime,
+      runGit,
+      makeMockRunGh(),
+      { fetchFn, pushPatches: false, prContext },
+    );
+
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(calls.filter((a) => a[0] === 'fetch')).toHaveLength(3);
+    expect(calls.some((a) => a[0] === 'push' || a[0] === 'commit' || a[0] === 'status')).toBe(
+      false,
+    );
+    expect(runtime.spawn).toHaveBeenCalledTimes(3);
+    expect(result.reviewedHead).toBe(HEAD);
+  });
+
+  it('fanoutReviewers reports baseUnavailable and runs no reviewer without a merge base', async () => {
+    const { runGit } = gitFake({ mergeBase: false });
+    const runtime = makeMockRuntime();
+
+    const result = await fanoutReviewers(
+      'x',
+      makeProduct(),
+      PR_URL,
+      'test-token',
+      runtime,
+      runGit,
+      makeMockRunGh(),
+      { fetchFn: makeMockFetchFn(null), pushPatches: false, prContext },
+    );
+
+    expect(result.status).toBe('error');
+    expect(result.baseUnavailable).toBe(true);
+    expect(result.reviewerResults).toEqual([]);
+    expect(runtime.spawn).not.toHaveBeenCalled();
+  });
+});

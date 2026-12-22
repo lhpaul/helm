@@ -27,6 +27,8 @@ import { isSessionTimeout, resolveSpecialistTimeoutMs } from './timeout.js';
 import {
   provisionReviewerWorkspace,
   pushReviewerPatches,
+  fetchReviewBase,
+  REVIEW_ITEM_CLONE_TIMEOUT_MS,
   artifactFileFor,
   artifactsDirFor,
   type OnBeforeOwnPush,
@@ -55,6 +57,12 @@ import {
   suppressOffDiffContractDrift,
 } from '../review-loop/contract-validation-scope.js';
 import type { ReviewHeadOutcome } from '../review-loop/approval.js';
+import {
+  formatPrContextSection,
+  formatPrRangeInstruction,
+  REVIEW_ITEM_TEST_SEVERITY_CONTRACT,
+  type ReviewPrContext,
+} from '../review-loop/pr-context.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -105,6 +113,8 @@ export type ReviewerFanoutResult = {
   reviewedHead?: string;
   /** `onReviewHead` did not clear the cloned head, so no reviewer ran (#175). */
   held?: boolean;
+  /** The PR base could not be fetched into the workspaces, so no reviewer ran (#174). */
+  baseUnavailable?: boolean;
 };
 
 export type ReviewCommentTransformInput = {
@@ -146,6 +156,18 @@ export interface FanoutReviewersOptions {
    * `held`, a rejection or an unconfirmed commit ends the fan-out.
    */
   onReviewHead?: (sha: string) => Promise<ReviewHeadOutcome> | ReviewHeadOutcome;
+  /**
+   * `false` makes the fan-out findings-only (#174): the code reviewer is told
+   * not to edit files and its workspace is never committed or pushed.
+   * Defaults to `true` (today's behaviour).
+   */
+  pushPatches?: boolean;
+  /**
+   * Review-item context (#174): PR data, exact base/head range and product
+   * knowledge. When set, no spec is fetched and the PR base commit is fetched
+   * into every workspace before any reviewer runs. Tracked items pass none.
+   */
+  prContext?: ReviewPrContext;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -257,9 +279,15 @@ export function buildReviewerParams(
     draftArtifactKind?: 'spec' | 'plan';
     contractValidationFiles?: string[];
     subsequentReviewPass?: boolean;
+    /** `false`: findings-only, the code reviewer must not edit files (#174). */
+    pushPatches?: boolean;
+    /** Review-item context (#174). Absent for tracked items. */
+    prContext?: ReviewPrContext;
   } = {},
 ): SpawnParams {
   const specialistCfg = product.specialists[SPECIALIST_CONFIG_KEY[kind]];
+  const prContext = options.prContext;
+  const findingsOnly = options.pushPatches === false;
   const specialistId = `${kind}-reviewer`;
 
   const kindLabel = kind.charAt(0).toUpperCase() + kind.slice(1);
@@ -279,10 +307,13 @@ export function buildReviewerParams(
       ? `The working directory is a shallow clone of the draft-${draftArtifactKind} review branch.`
       : `The working directory is a shallow clone of the \`${branchName}\` review branch.`,
     '',
-    `To inspect the diff: \`git fetch --depth 1 origin ${defaultBranch}\` then \`git diff origin/${defaultBranch}...HEAD\``,
+    prContext
+      ? formatPrRangeInstruction(prContext)
+      : `To inspect the diff: \`git fetch --depth 1 origin ${defaultBranch}\` then \`git diff origin/${defaultBranch}...HEAD\``,
   ].join('\n');
 
   const specSection = spec ? ['', '## Spec', '', spec, ''].join('\n') : '';
+  const prContextSection = prContext ? formatPrContextSection(prContext, 'reviewer') : '';
 
   const hintsSection = buildExtraHintsSection(specialistCfg.extra_hints);
 
@@ -338,8 +369,14 @@ export function buildReviewerParams(
         formatContractValidationScopeBlock(options.contractValidationFiles),
         formatSubsequentReviewPassBlock(options.subsequentReviewPass === true),
         '',
-        '**Applying mechanical fixes (code reviewer only):**',
-        'If you identify mechanical, low-risk fixes (typos, formatting, dead-code removal, obvious simplifications without logic changes), apply them directly to the files in the working directory. The orchestrator will commit and push. For non-mechanical or invasive changes, surface them as findings only — do NOT modify files. **This mechanical-fix permission never extends to schema, migration, or entity-type files: contract drift (see above) is findings-only regardless of how simple the change appears.**',
+        ...(findingsOnly
+          ? [
+              '**Findings-only review:** Do not modify any files in the working directory, not even for mechanical fixes. Surface every finding, however small, in your review only. The orchestrator does not commit or push anything for this PR.',
+            ]
+          : [
+              '**Applying mechanical fixes (code reviewer only):**',
+              'If you identify mechanical, low-risk fixes (typos, formatting, dead-code removal, obvious simplifications without logic changes), apply them directly to the files in the working directory. The orchestrator will commit and push. For non-mechanical or invasive changes, surface them as findings only — do NOT modify files. **This mechanical-fix permission never extends to schema, migration, or entity-type files: contract drift (see above) is findings-only regardless of how simple the change appears.**',
+            ]),
       ].join('\n');
       break;
 
@@ -377,10 +414,14 @@ export function buildReviewerParams(
             '- Flag excessive mocking that may hide real bugs.',
             '- Identify tests that may be flaky (time-dependent, order-dependent, environment-dependent).',
             '',
-            '**Severity contract (ADR-043 §5) — the acceptance criteria set the bar:**',
-            '- Every finding must cite the acceptance criterion it maps to. A finding you cannot tie to an AC line is filed at **LOW** or **INFO**, never higher.',
-            '- Asking for a higher-fidelity test artifact than the AC requires — a real-device run, an end-to-end or UI-automation harness, a framework runtime rendering the real app — is a suggestion, not a blocker. Cap it at **LOW** unless an AC names that artifact.',
-            '- If the AC closed on a narrower artifact (a unit smoke, a contract test) and that artifact is present and meaningful, say so and move on. Restating the same fidelity ask in new words across reviews is not a new finding.',
+            ...(prContext
+              ? [REVIEW_ITEM_TEST_SEVERITY_CONTRACT]
+              : [
+                  '**Severity contract (ADR-043 §5) — the acceptance criteria set the bar:**',
+                  '- Every finding must cite the acceptance criterion it maps to. A finding you cannot tie to an AC line is filed at **LOW** or **INFO**, never higher.',
+                  '- Asking for a higher-fidelity test artifact than the AC requires — a real-device run, an end-to-end or UI-automation harness, a framework runtime rendering the real app — is a suggestion, not a blocker. Cap it at **LOW** unless an AC names that artifact.',
+                  '- If the AC closed on a narrower artifact (a unit smoke, a contract test) and that artifact is present and meaningful, say so and move on. Restating the same fidelity ask in new words across reviews is not a new finding.',
+                ]),
             '',
             '**Do not modify any files in the working directory.** Surface all findings in your review only (written to the artifact path shown below). The orchestrator does not push changes from security or test reviewers.',
           ].join('\n');
@@ -390,6 +431,7 @@ export function buildReviewerParams(
   const prompt = [
     commonHeader,
     specSection,
+    ...(prContextSection ? [prContextSection] : []),
     ...(hintsSection ? [hintsSection] : []),
     kindSpecificInstructions,
     outputInstruction,
@@ -447,8 +489,9 @@ export function hasUsableReview(reviewBody: string): boolean {
  *
  * 1. Checks agent status.
  * 2. Reads review.md from workspacePath (falls back to a placeholder if missing).
- * 3. For code-reviewer only: calls pushReviewerPatches — if patches were applied,
- *    appends the commit SHA to the review comment body.
+ * 3. For code-reviewer only, unless `pushPatches` is false (#174): calls
+ *    pushReviewerPatches — if patches were applied, appends the commit SHA to
+ *    the review comment body.
  * 4. Posts the review content as a PR comment.
  * 5. If the push failed: returns status 'error' with commentPosted: true.
  *
@@ -467,6 +510,7 @@ export async function handleReviewerResult(
   branchName?: string,
   transformReviewComment?: ReviewCommentTransform,
   onBeforeOwnPush?: OnBeforeOwnPush,
+  pushPatches = true,
 ): Promise<ReviewerResult> {
   const baseResult = {
     kind,
@@ -504,9 +548,10 @@ export async function handleReviewerResult(
     ].join('\n');
   }
 
-  // For code-reviewer only: attempt to push any mechanical fixes.
+  // For code-reviewer only: attempt to push any mechanical fixes. A
+  // findings-only pass (#174) never commits or pushes.
   let pushError: string | undefined;
-  if (kind === 'code') {
+  if (kind === 'code' && pushPatches) {
     try {
       const pushResult = await pushReviewerPatches(
         {
@@ -665,6 +710,8 @@ export async function fanoutReviewers(
     transformReviewComment,
     draftArtifactKind,
     subsequentReviewPass = false,
+    pushPatches = true,
+    prContext,
   } = options;
   const codeRepo = selectedCodeRepo ?? product.code_repos[0];
   if (!codeRepo) {
@@ -679,15 +726,18 @@ export async function fanoutReviewers(
   }
 
   // Best-effort spec fetch — reviewers get context but dispatch is not blocked.
+  // A review item (#174) has no spec, so nothing is fetched for it.
   let spec: string | undefined;
-  try {
-    const fetched = await fetchSpecForPlan(product, externalId, githubToken, fetchFn ?? fetch);
-    spec = fetched ?? undefined;
-  } catch (err) {
-    console.warn(
-      '[fanout] Spec fetch failed, continuing without spec:',
-      err instanceof Error ? err.message : String(err),
-    );
+  if (!prContext) {
+    try {
+      const fetched = await fetchSpecForPlan(product, externalId, githubToken, fetchFn ?? fetch);
+      spec = fetched ?? undefined;
+    } catch (err) {
+      console.warn(
+        '[fanout] Spec fetch failed, continuing without spec:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
   // Provision all 3 workspaces in parallel.
@@ -697,12 +747,20 @@ export async function fanoutReviewers(
   // the remote, so each reviewer workspace contains the real PR contents.
   const provisionResults = await Promise.allSettled(
     REVIEWER_KINDS.map((kind) =>
-      provisionReviewerWorkspace({ externalId, codeRepo, githubToken, branchName }, runGit).then(
-        (result) => ({
-          kind,
-          workspacePath: result.workspacePath,
-        }),
-      ),
+      provisionReviewerWorkspace(
+        {
+          externalId,
+          codeRepo,
+          githubToken,
+          branchName,
+          // Review items bound the clone (#174); tracked items keep today's clone.
+          ...(prContext ? { cloneTimeoutMs: REVIEW_ITEM_CLONE_TIMEOUT_MS } : {}),
+        },
+        runGit,
+      ).then((result) => ({
+        kind,
+        workspacePath: result.workspacePath,
+      })),
     ),
   );
 
@@ -753,6 +811,41 @@ export async function fanoutReviewers(
     };
   }
 
+  // Review items (#174): bring the PR base into every clone so reviewers can
+  // diff the exact `<base>...<head>` range. No merge base → no reviewer runs.
+  if (prContext) {
+    const baseFetches = await Promise.allSettled(
+      [...workspacePaths.values()].map((workspacePath) =>
+        fetchReviewBase(
+          {
+            workspacePath,
+            codeRepo,
+            githubToken,
+            baseSha: prContext.baseSha,
+            headSha: prContext.headSha,
+          },
+          runGit,
+        ),
+      ),
+    );
+    const failed = baseFetches.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (failed) {
+      await removeWorkspaces(workspacePaths);
+      return {
+        reviewerResults: [],
+        prUrl,
+        status: 'error',
+        costUsd: 0,
+        durationMs: 0,
+        error: `PR base unavailable: ${failed.reason instanceof Error ? failed.reason.message : String(failed.reason)}`,
+        baseUnavailable: true,
+        ...(reviewedHead ? { reviewedHead } : {}),
+      };
+    }
+  }
+
   // All workspaces provisioned — spawn all 3 agents in parallel.
   const reviewerResults: ReviewerResult[] = [];
 
@@ -788,6 +881,8 @@ export async function fanoutReviewers(
           draftArtifactKind,
           contractValidationFiles,
           subsequentReviewPass,
+          ...(pushPatches ? {} : { pushPatches }),
+          ...(prContext ? { prContext } : {}),
         });
         const session = await runtime.spawn(params);
         const agentResult = await session.wait();
@@ -804,6 +899,7 @@ export async function fanoutReviewers(
           branchName,
           scopedTransform,
           options.onBeforeOwnPush,
+          pushPatches,
         );
         return reviewerResult;
       }),

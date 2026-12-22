@@ -123,6 +123,23 @@ describe('label grants', () => {
     expect(world.github.ready()).toBe(true);
   });
 
+  it.each([
+    ['the removal and the re-add', 1],
+    ['the re-add', 2],
+  ])('grants nothing while the events API does not show %s', async (_name, visible) => {
+    world.github.addLabel('writer');
+    world.github.advance(60);
+    world.github.removeLabel('triager');
+    world.github.addLabel('triager');
+    world.github.visibleEvents = visible;
+    expect(await world.labeled('triager')).toMatchObject({ status: 'unavailable' });
+    expect(await world.item()).toBeNull();
+    expect(world.passes).toHaveLength(0);
+
+    world.github.visibleEvents = Infinity;
+    expect(await world.labeled('triager')).toMatchObject({ reason: 'no_write_permission' });
+  });
+
   it('drops the grant when the application was replaced and only cleanup runs', async () => {
     world.github.addLabel('writer');
     await world.labeled();

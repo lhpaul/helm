@@ -51,6 +51,8 @@ const HANDLED_DELIVERIES_CAP = 50;
 const API_ECHO_TTL_MS = 10 * 60_000;
 /** GitHub's API can lag behind the webhook it just sent. */
 const LAG_RETRY_DELAYS_MS = [1_000, 2_000];
+/** A payload's `updated_at` can be a little later than the label event it reports. */
+const LABEL_EVENT_SKEW_MS = 5_000;
 
 type WebhookSource = {
   deliveryId?: string;
@@ -421,7 +423,10 @@ export class ReviewItemService {
     } else if (!hasReviewLabel(pr)) {
       review.grant = null;
     } else if (trigger.kind === 'label' || review.grant) {
-      const application = await this.readApplication(key, trigger.kind === 'label');
+      const application = await this.readApplication(
+        key,
+        trigger.kind === 'label' ? trigger : undefined,
+      );
       const current = application && !application.removed ? application : null;
       if (!current) {
         review.grant = null;
@@ -554,16 +559,31 @@ export class ReviewItemService {
     }
   }
 
-  private async readApplication(key: PrKey, retry: boolean): Promise<LabelApplication | null> {
+  /**
+   * The latest `helm:review` application. For a `labeled` event it must be the
+   * announced one or a newer one: an older answer would credit the request to
+   * whoever applied the label before, so it fails instead.
+   */
+  private async readApplication(
+    key: PrKey,
+    announced?: { updatedAt?: string },
+  ): Promise<LabelApplication | null> {
     const read = () =>
       this.github.latestLabelApplication(key.owner, key.repo, key.prNumber, REVIEW_LABEL);
+    const since = announced?.updatedAt
+      ? Date.parse(announced.updatedAt) - LABEL_EVENT_SKEW_MS
+      : -Infinity;
+    const shown = (application: LabelApplication | null) =>
+      application !== null && !application.removed && Date.parse(application.createdAt) >= since;
     try {
       let application = await read();
-      for (const delay of retry ? LAG_RETRY_DELAYS_MS : []) {
-        if (application && !application.removed) break;
+      if (!announced) return application;
+      for (const delay of LAG_RETRY_DELAYS_MS) {
+        if (shown(application)) return application;
         await this.sleep(delay);
         application = await read();
       }
+      if (!shown(application)) throw new GitHubReviewError('The label event is not visible yet');
       return application;
     } catch (err) {
       logFailure('label event read', err);
@@ -598,7 +618,7 @@ export class ReviewItemService {
   ): Promise<number | null> {
     const { owner, repo, prNumber } = target.key;
     if (hasReviewLabel(pr)) {
-      const observed = await this.readApplication(target.key, false);
+      const observed = await this.readApplication(target.key);
       return observed && !observed.removed ? observed.eventId : null;
     }
     const readEvents = () => this.github.listLabelEvents(owner, repo, prNumber, REVIEW_LABEL);
@@ -954,7 +974,7 @@ export class ReviewItemService {
     try {
       const pr = await this.readPullRequest(key, { kind: 'job-ended' });
       if (ineligibility(pr) || !hasReviewLabel(pr) || !sameRange(rangeOf(pr), running)) return 'no';
-      const application = await this.readApplication(key, false);
+      const application = await this.readApplication(key);
       if (!application || application.removed || application.eventId !== grant.eventId) return 'no';
     } catch {
       return 'unknown';

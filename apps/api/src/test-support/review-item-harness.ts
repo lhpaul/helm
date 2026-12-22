@@ -101,8 +101,14 @@ function fakePullRequest() {
     commentBodies,
     failing,
     permissionReads,
+    /** The events API lags: only the first `n` events show. */
+    visibleEvents: Infinity,
     /** Runs right after Helm's own label call, before it reads the events. */
     afterHelmLabels: null as (() => void) | null,
+    /** Seconds pass on GitHub's clock. */
+    advance(seconds: number): void {
+      nextEventId += seconds;
+    },
     addLabel(actor: string): number {
       if (!pull.labels.includes(REVIEW_LABEL)) pull.labels.push(REVIEW_LABEL);
       return record('labeled', actor);
@@ -150,11 +156,11 @@ function fakePullRequest() {
     },
     async listLabelEvents() {
       read('events');
-      return structuredClone(events);
+      return structuredClone(events.slice(0, world.visibleEvents));
     },
     async latestLabelApplication() {
       read('events');
-      return latestApplication(events);
+      return latestApplication(events.slice(0, world.visibleEvents));
     },
     async listIssueCommentBodies() {
       read('comments');

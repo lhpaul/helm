@@ -28,7 +28,7 @@ import {
 } from './github-review.js';
 import { getItemStore, getJobStore, getProductRegistry } from './index.js';
 import type { Job } from './job-store.js';
-import { findCodeRepo, findProductByCodeRepo } from './product-repos.js';
+import { findProductByCodeRepo } from './product-repos.js';
 import { isPassBound, type ReviewApprovalService } from './review-approval.js';
 import { normalizePrKey, type PrKey } from './review-approval-store.js';
 import { passTimeoutSec } from './review-pass.js';
@@ -222,8 +222,11 @@ export class ReviewItemService {
     return new Date(this.now()).toISOString();
   }
 
-  private withLock<T>(target: ReviewTarget, task: () => Promise<T>): Promise<T> {
-    const id = `${target.product.product.slug}/${reviewItemExternalId(target.key)}`;
+  private withLock<T>(
+    item: { product: Product; externalId: string },
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const id = `${item.product.product.slug}/${item.externalId}`;
     const run = (this.locks.get(id) ?? Promise.resolve()).then(task, task);
     const tail = run.catch(() => undefined);
     this.locks.set(id, tail);
@@ -287,7 +290,8 @@ export class ReviewItemService {
   }
 
   async reconcile(target: ReviewTarget, trigger: ReviewTrigger): Promise<ReconcileResult> {
-    return this.withLock(target, async () => {
+    const externalId = reviewItemExternalId(target.key);
+    return this.withLock({ product: target.product, externalId }, async () => {
       try {
         return await this.reconcileLocked(target, trigger);
       } catch (err) {
@@ -314,17 +318,16 @@ export class ReviewItemService {
         if (!isReviewItem(item)) continue;
         const { queued, running, owner, repo, prNumber } = item.review;
         if (!queued && !running) continue;
-        const codeRepo = findCodeRepo(product, owner, repo);
-        if (!codeRepo) continue;
-        const target: ReviewTarget = { product, codeRepo, key: { owner, repo, prNumber } };
+        const key = { owner, repo, prNumber };
         try {
           if (running && isLive(await jobStore.getJob(running.jobId))) continue;
           if (queued?.held) {
             // Retried outside the lock: it can take a while.
-            if (!(await this.approvals.ensurePending(target.key, queued.generation))) continue;
-            await this.releaseHeld(target, queued.generation);
+            if (!(await this.approvals.ensurePending(key, queued.generation))) continue;
+            await this.releaseHeld(product, item.externalId, queued.generation);
           }
-          await this.reconcile(target, { kind: 'sweep' });
+          // Resolves the product again: the registry may have changed since.
+          await this.handle(key, { kind: 'sweep' });
         } catch (err) {
           logFailure(`sweep of ${item.externalId}`, err);
         }
@@ -332,10 +335,14 @@ export class ReviewItemService {
     }
   }
 
-  private async releaseHeld(target: ReviewTarget, generation: number): Promise<void> {
-    await this.withLock(target, async () => {
-      const store = await getItemStore(target.product.product.slug);
-      const item = await store.get(reviewItemExternalId(target.key));
+  private async releaseHeld(
+    product: Product,
+    externalId: string,
+    generation: number,
+  ): Promise<void> {
+    await this.withLock({ product, externalId }, async () => {
+      const store = await getItemStore(product.product.slug);
+      const item = await store.get(externalId);
       if (!item || !isReviewItem(item) || item.review.queued?.generation !== generation) return;
       const queued: QueuedReviewPass = { ...item.review.queued };
       delete queued.held;
@@ -860,7 +867,7 @@ export class ReviewItemService {
       logFailure(`pass ${jobId}`, err);
     }
     await this.finish(target, externalId, running, result, error);
-    await this.reconcile(target, { kind: 'job-ended' });
+    await this.handle(target.key, { kind: 'job-ended' });
   }
 
   /** The pass may not start: superseded, or `pending` could not be written. */
@@ -871,7 +878,7 @@ export class ReviewItemService {
     queued: QueuedReviewPass,
     outcome: 'superseded' | 'status_write_failed',
   ): Promise<void> {
-    await this.withLock(target, async () => {
+    await this.withLock({ product: target.product, externalId }, async () => {
       await this.endJob(running.jobId, { status: 'cancelled', error: outcome });
       const store = await getItemStore(target.product.product.slug);
       const item = await store.get(externalId);
@@ -887,7 +894,7 @@ export class ReviewItemService {
       }
       await store.saveReview(externalId, review);
     });
-    await this.reconcile(target, { kind: 'job-ended' });
+    await this.handle(target.key, { kind: 'job-ended' });
   }
 
   /** Records the result. Only a grant that is still valid lets it approve. */
@@ -898,7 +905,7 @@ export class ReviewItemService {
     result: ReviewItemPassResult | undefined,
     error: string | undefined,
   ): Promise<void> {
-    await this.withLock(target, async () => {
+    await this.withLock({ product: target.product, externalId }, async () => {
       const { key } = target;
       try {
         const store = await getItemStore(target.product.product.slug);

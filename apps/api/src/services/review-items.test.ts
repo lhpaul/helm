@@ -499,6 +499,29 @@ describe('sweep', () => {
     expect(world.github.ready()).toBe(true);
   });
 
+  it('does not start queued work of a repo that became ambiguous', async () => {
+    const release = world.hold();
+    world.github.addLabel('writer');
+    await world.labeled();
+    await world.running(1);
+    await pushed(B);
+    world.products.push({
+      ...reviewProduct,
+      product: { slug: 'other', name: 'Other' },
+    } as typeof reviewProduct);
+    release();
+    await world.idle();
+    await sweepReviewApprovals();
+    await world.idle();
+    expect(heads()).toEqual([A]);
+    expect((await world.item())!.review.queued).toMatchObject({ headSha: B });
+
+    world.products.pop();
+    await sweepReviewApprovals();
+    await world.idle();
+    expect(heads()).toEqual([A, B]);
+  });
+
   it('queues nothing on its own', async () => {
     await reviewed();
     await sweepReviewApprovals();

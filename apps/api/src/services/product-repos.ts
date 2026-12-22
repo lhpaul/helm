@@ -9,7 +9,7 @@ export type ProductRepoMatch =
   | { kind: 'ambiguous'; slugs: string[] };
 
 /** The product's `code_repos` entry for a repo, matched case-insensitively. */
-export function findCodeRepo(product: Product, owner: string, repo: string): CodeRepo | undefined {
+function findCodeRepo(product: Product, owner: string, repo: string): CodeRepo | undefined {
   return product.code_repos.find((entry) => {
     try {
       const parsed = parseGitHubRepoUrl(entry.url);

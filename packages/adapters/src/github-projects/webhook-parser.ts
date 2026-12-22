@@ -43,8 +43,10 @@ const PullRequestWebhookSchema = z.object({
   action: z.string(),
   /** `synchronize` only: the head before the push. */
   before: z.string().optional(),
-  /** `labeled` only. */
+  /** `labeled` and `unlabeled` only. */
   label: z.object({ name: z.string() }).optional(),
+  /** `edited` only; `base` is set when the PR was re-targeted. */
+  changes: z.object({ base: z.unknown().optional() }).optional(),
   pull_request: z.object({
     id: z.number().int().positive().optional(),
     number: z.number().int().positive().optional(),
@@ -457,7 +459,6 @@ export function parseGitHubWebhook(
       const parsed = PullRequestWebhookSchema.safeParse(payload);
       if (!parsed.success) return { type: 'unknown', raw: rawEvent };
       const { action, pull_request: pr } = parsed.data;
-      // Only a closed+merged PR is actionable; any other action is noise.
       if (action === 'closed' && pr.merged === true) {
         if (pr.id === undefined) return { type: 'unknown', raw: rawEvent };
         return {
@@ -470,8 +471,14 @@ export function parseGitHubWebhook(
           timestamp,
         };
       }
+      // A re-target changes the reviewed diff. Helm's own branches keep ignoring it.
+      const retargeted =
+        action === 'edited' &&
+        parsed.data.changes?.base != null &&
+        !pr.head.ref.startsWith('helm/');
       if (
         action === 'synchronize' ||
+        retargeted ||
         ((action === 'opened' || action === 'reopened') && isEarlyDraftArtifactBranch(pr.head.ref))
       ) {
         return {
@@ -489,9 +496,24 @@ export function parseGitHubWebhook(
         };
       }
       const repository = parsed.data.repository;
-      if (action === 'labeled' && parsed.data.label && repository && pr.number !== undefined) {
+      if (action === 'closed' && repository && pr.number !== undefined) {
         return {
-          type: 'pull_request_labeled',
+          type: 'pull_request_closed',
+          owner: repository.owner.login,
+          repo: repository.name,
+          prNumber: pr.number,
+          headRef: pr.head.ref,
+          timestamp,
+        };
+      }
+      if (
+        (action === 'labeled' || action === 'unlabeled') &&
+        parsed.data.label &&
+        repository &&
+        pr.number !== undefined
+      ) {
+        return {
+          type: action === 'labeled' ? 'pull_request_labeled' : 'pull_request_unlabeled',
           owner: repository.owner.login,
           repo: repository.name,
           prNumber: pr.number,

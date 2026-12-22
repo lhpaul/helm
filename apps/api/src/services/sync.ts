@@ -121,6 +121,11 @@ export async function syncProductItems(
 
     // Read and validate existing state — treat malformed disk data as absent (rebuild).
     const rawExisting = await readJsonFn<unknown>(filePath);
+    if ((rawExisting as { kind?: unknown } | null)?.kind === 'review') {
+      // A review item has no tracker issue (ADR-048): the tracker cannot move it.
+      skipped++;
+      continue;
+    }
     const existing = rawExisting !== null ? parseExistingState(rawExisting) : null;
     const now = new Date().toISOString();
 

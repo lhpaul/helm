@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { WORKFLOW_STAGES } from '@helm/workflow';
-import { EXTERNAL_ID_REGEX } from '../services/types.js';
+import { ReviewItemNotAllowedError } from '../services/errors.js';
+import { EXTERNAL_ID_REGEX, isReviewItem } from '../services/types.js';
 import { mapErrorToResponse, validateExternalId } from '../lib/http-errors.js';
 import { getItemStore, getProductConfig } from '../services/index.js';
 import { createItem, transitionItem } from '../services/item-service.js';
@@ -84,7 +85,7 @@ function mapGitHubPullRequestLookupError(err: GitHubPullRequestLookupError): {
 // ── Error → HTTP status mapping ───────────────────────────────────────────────
 // 400 Bad Request:          Zod validation failure, invalid externalId path param
 // 404 Not Found:            ItemNotFoundError
-// 409 Conflict:             ItemAlreadyExistsError
+// 409 Conflict:             ItemAlreadyExistsError, ReviewItemNotAllowedError
 // 422 Unprocessable Entity: WorkflowTransitionError (item exists + inputs valid,
 //                           but the specific transition is not permitted right now)
 // 500 Internal Server Error: product config unavailable, unexpected errors
@@ -136,7 +137,7 @@ itemsRouter.get('/items', async (c) => {
   const config = await getProductConfig();
   const store = await getItemStore(config.product.slug);
   const items = await store.list();
-  return c.json(items);
+  return c.json(items.filter((item) => !isReviewItem(item)));
 });
 
 // ── POST /api/items/:externalId/transitions ───────────────────────────────────
@@ -198,6 +199,12 @@ itemsRouter.post('/items/:externalId/merge-reconciliation', async (c) => {
   } catch (err) {
     console.error('[items] Failed to load product config for merge reconciliation:', err);
     return c.json({ error: 'Product configuration unavailable' }, 500);
+  }
+
+  // Review items end with their PR and never merge into the workflow (ADR-048).
+  const item = await (await getItemStore(product.product.slug)).get(externalId);
+  if (item && isReviewItem(item)) {
+    return c.json({ error: new ReviewItemNotAllowedError(externalId).message }, 409);
   }
 
   // Allowlist before any GitHub call so the shared token cannot probe arbitrary repos.

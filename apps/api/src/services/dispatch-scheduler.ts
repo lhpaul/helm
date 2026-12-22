@@ -18,7 +18,7 @@ import { getIssueTrackerAdapter, getJobStore, getProductRegistry, getItemStore }
 import { readGitHubTokenFromEnv } from '../lib/github-token.js';
 import type { Job } from './job-store.js';
 import type { ItemState } from './types.js';
-import { EXTERNAL_ID_REGEX } from './types.js';
+import { EXTERNAL_ID_REGEX, isReviewItem } from './types.js';
 import {
   getReviewDispatchOutbox,
   type PendingExternalReviewIntent,
@@ -41,6 +41,7 @@ import { createGitHubCodeRabbitReviewLoader } from './coderabbit-review-loader.j
 import { createGitHubCodexGitHubReviewLoader } from './codex-github-review-loader.js';
 import { getReviewApprovalService } from './review-approval.js';
 import type { PrKey } from './review-approval-store.js';
+import { getReviewItemService } from './review-items.js';
 import {
   continuablePass,
   isReviewSpecialist,
@@ -59,6 +60,8 @@ export const DUPLICATE_TARGET_REVISION = 'Duplicate target revision';
 export const DRAFT_REVIEWER_NO_LONGER_APPLICABLE = 'Draft reviewer no longer applicable';
 export const NO_MATCHING_PENDING_EXTERNAL_REVIEW = 'No matching pending external review';
 export const REVIEW_PASS_SUPERSEDED = 'Review pass superseded';
+/** Review items (#174) are only dispatched by the review-item service. */
+export const REVIEW_ITEM_NOT_DISPATCHABLE = 'Review items are not dispatched as tracked items';
 /** Parked early-loop intents may be replayed before the item reaches draft stage. */
 const DRAFT_REVIEWER_NOT_YET_APPLICABLE = 'Draft reviewer not yet applicable';
 
@@ -1250,6 +1253,11 @@ export async function sweepReviewApprovals(): Promise<void> {
     }
   }
 
+  // Review items queue their passes on the item, not in the outbox (#174).
+  await getReviewItemService()
+    ?.sweep()
+    .catch((err) => logErrorMetadata('review item sweep', err));
+
   await approvals.reconcileDirty();
 }
 
@@ -1671,6 +1679,11 @@ export async function scheduleItemDispatch(input: {
       `[dispatch-scheduler] skip: item not found (${input.productSlug}/${input.externalId})`,
     );
     return { scheduled: false, reason: DISPATCH_UNAVAILABLE };
+  }
+
+  if (isReviewItem(item)) {
+    console.info(`[dispatch-scheduler] skip: ${input.externalId} is a review item`);
+    return { scheduled: false, reason: REVIEW_ITEM_NOT_DISPATCHABLE };
   }
 
   const requestedSpecialist = input.specialistId ?? inferEarlyLoopDraftReviewer(product, item);

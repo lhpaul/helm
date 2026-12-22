@@ -512,6 +512,49 @@ export class ReviewApprovalService {
     this.scheduleReconcile(pr);
   }
 
+  // ── Review items (#174) ────────────────────────────────────────────────────
+
+  /**
+   * Takes back a review item's approval: its request was withdrawn, or nothing
+   * can confirm it any more. Leaves a record that approves nothing alone, so a
+   * pass that is still running keeps its place.
+   */
+  async revokeApproval(pr: PrKey, reason: string): Promise<void> {
+    await this.takeBack(pr, reason, (record) => record.state === 'success');
+  }
+
+  /**
+   * Starts a review item's record over: the PR's range changed, or its queued
+   * pass was dropped. Whatever pass owned the record is superseded.
+   */
+  async resetApproval(pr: PrKey, input: { reason: string; head?: string }): Promise<void> {
+    await this.takeBack(pr, input.reason, () => true, input.head);
+  }
+
+  private async takeBack(
+    pr: PrKey,
+    reason: string,
+    applies: (record: ApprovalRecord) => boolean,
+    head?: string,
+  ): Promise<void> {
+    const changed = await this.store.update(pr, (record) => {
+      // Other artifacts have their own head tracking (`onSynchronize`).
+      if (!record || record.artifact !== 'review' || !applies(record)) {
+        return { record: null, value: false };
+      }
+      record.lifecycle += 1;
+      record.lifecycleStart = null;
+      record.state = 'pending';
+      record.reason = reason;
+      record.headSha = head ?? record.headSha;
+      record.reviewedSha = null;
+      record.statusTarget = pendingTarget(record.headSha);
+      if (record.pass) record.pass.closed = true;
+      return { record: this.touched(record), value: true };
+    });
+    if (changed) this.scheduleReconcile(pr);
+  }
+
   // ── Webhooks ───────────────────────────────────────────────────────────────
 
   async onSynchronize(

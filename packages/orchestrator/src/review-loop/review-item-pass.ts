@@ -11,8 +11,7 @@
  *
  * It never dispatches remediation, never pushes, takes no `transition`
  * callback and never writes the ADR-042 ledger. It always upserts the
- * `helm:review-loop-summary` comment with the outcome. Nothing calls it yet;
- * the API wires it in a later PR.
+ * `helm:review-loop-summary` comment with the outcome.
  */
 import type { CodeRepo, Product } from '@helm/shared';
 import type { IAgentRuntime } from '../runtime.js';

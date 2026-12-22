@@ -308,3 +308,26 @@ describe('syncProductItems', () => {
     });
   });
 });
+
+describe('review items (#174)', () => {
+  it('are never written by a tracker item with the same id', async () => {
+    const writes: Array<{ path: string; data: unknown }> = [];
+    const existing: ItemState = {
+      externalId: 'pr.o.r.1',
+      productSlug: 'helm-playground',
+      kind: 'review',
+      currentStage: 'code-review',
+      history: [],
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+    const result = await syncProductItems(
+      BASE_PRODUCT,
+      'token',
+      tmpdir(),
+      makeOptions([makeItem({ externalId: 'pr.o.r.1' })], writes, { 'pr.o.r.1': existing }),
+    );
+    expect(result).toMatchObject({ synced: 0, skipped: 1 });
+    expect(writes).toEqual([]);
+  });
+});

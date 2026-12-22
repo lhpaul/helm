@@ -10,6 +10,8 @@ import {
 } from '../services/dispatch-scheduler.js';
 import { getReviewApprovalService } from '../services/review-approval.js';
 import { isReviewSpecialist } from '../services/review-pass.js';
+import { ReviewItemNotAllowedError } from '../services/errors.js';
+import { isReviewItem } from '../services/types.js';
 import { validateExternalId } from '../lib/http-errors.js';
 import { readGitHubTokenFromEnv } from '../lib/github-token.js';
 
@@ -104,6 +106,10 @@ dispatchRouter.post('/products/:slug/items/:externalId/dispatch', async (c) => {
   // Also reject when the item belongs to a different product than the URL slug.
   if (!item || item.productSlug !== slug) {
     return c.json({ error: `Item not found: ${externalId}` }, 404);
+  }
+
+  if (isReviewItem(item)) {
+    return c.json({ error: new ReviewItemNotAllowedError(externalId).message }, 409);
   }
 
   // ── Product-readiness gate (ADR-026) ────────────────────────────────────────

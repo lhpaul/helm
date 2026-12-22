@@ -1,4 +1,4 @@
-import type { ReviewLoopLedger } from '@helm/orchestrator';
+import type { ReviewItemOutcome, ReviewLoopLedger } from '@helm/orchestrator';
 import type { WorkflowStage } from '@helm/workflow';
 
 /**
@@ -105,6 +105,65 @@ export type AcceptedFinding = {
 };
 
 /**
+ * Permission to review a PR (#174), valid only for the `helm:review` label
+ * application (`eventId`) it was given for.
+ */
+export type ReviewGrant =
+  | { source: 'label'; login: string; eventId: number; grantedAt: string }
+  | { source: 'operator'; eventId: number; grantedAt: string };
+
+/** The diff a pass reviews. */
+export type ReviewRange = { baseRef: string; baseSha: string; headSha: string };
+
+/** The single queue slot of a review item. */
+export type QueuedReviewPass = ReviewRange & {
+  requestedAt: string;
+  reason: string;
+  /** Every request this pass answers. */
+  requestKeys: string[];
+  /** Its generation in the PR's approval record (#175). */
+  generation: number;
+  /** The `pending` status could not be written; only the sweep retries it. */
+  held?: boolean;
+};
+
+export type RunningReviewPass = ReviewRange & {
+  jobId: string;
+  generation: number;
+  startedAt: string;
+  requestKeys: string[];
+};
+
+export type CompletedReviewPass = ReviewRange & {
+  jobId: string;
+  startedAt: string;
+  completedAt: string;
+  outcome: ReviewItemOutcome;
+  /** Head the reviewers were confirmed at, when established. */
+  reviewedSha: string | null;
+};
+
+/** State of a review item: a PR made outside the Helm workflow (ADR-048). */
+export type ReviewItemData = {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  prUrl: string;
+  /** `ended` once the PR was seen closed or merged; it never goes back. */
+  status: 'active' | 'ended';
+  grant: ReviewGrant | null;
+  queued: QueuedReviewPass | null;
+  running: RunningReviewPass | null;
+  lastPass: CompletedReviewPass | null;
+  /** Range at the last reconciliation; `seq` counts its changes. */
+  lastSeenRange: (ReviewRange & { seq: number }) | null;
+  /** Requests already answered by a pass, newest last (capped). */
+  servedRequestKeys: string[];
+  /** `X-GitHub-Delivery` ids already handled, newest last (capped). */
+  handledDeliveries: string[];
+};
+
+/**
  * The persisted state of a tracked item in Helm's workflow.
  * Written to data/items/{externalId}.json by ItemStore.
  */
@@ -113,6 +172,13 @@ export type ItemState = {
   externalId: string;
   /** Slug of the product this item belongs to */
   productSlug: string;
+  /**
+   * Absent means `tracked`. A `review` item (ADR-048) has no tracker issue: Helm
+   * never writes it to the tracker and it never leaves `code-review`.
+   */
+  kind?: 'tracked' | 'review';
+  /** Set when `kind` is `review`. */
+  review?: ReviewItemData;
   currentStage: WorkflowStage;
   /** Always contains at least one event (the creation event with fromStage=null) */
   history: WorkflowEvent[];
@@ -130,3 +196,9 @@ export type ItemState = {
   /** ISO 8601 — updated on every transition */
   updatedAt: string;
 };
+
+export type ReviewItem = ItemState & { kind: 'review'; review: ReviewItemData };
+
+export function isReviewItem(item: Pick<ItemState, 'kind'>): item is ReviewItem {
+  return item.kind === 'review';
+}

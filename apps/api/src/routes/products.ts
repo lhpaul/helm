@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { getProductRegistry, getItemStore } from '../services/index.js';
 import { approvalsDir, ReviewApprovalStore } from '../services/review-approval-store.js';
-import { EXTERNAL_ID_REGEX } from '../services/types.js';
+import { EXTERNAL_ID_REGEX, isReviewItem } from '../services/types.js';
 import { publicProductResponse } from './product-response.js';
 
 export const productsRouter = new Hono();
@@ -119,9 +119,13 @@ productsRouter.get('/products/:slug/items/:externalId', async (c) => {
 
 // ── GET /api/products/:slug/items ─────────────────────────────────────────────
 
+// Review items (#174) are left out unless `?kind=all` asks for them.
+
 productsRouter.get('/products/:slug/items', async (c) => {
   const slug = parseSlug(c.req.param('slug'));
   if (!slug) return c.json({ error: 'Invalid product slug' }, 400);
+  const kind = c.req.query('kind');
+  if (kind !== undefined && kind !== 'all') return c.json({ error: 'Invalid "kind"' }, 400);
 
   try {
     const products = await getProductRegistry();
@@ -130,7 +134,9 @@ productsRouter.get('/products/:slug/items', async (c) => {
 
     const store = await getItemStore(slug);
     const allItems = await store.list();
-    const items = allItems.filter((item) => item.productSlug === slug);
+    const items = allItems.filter(
+      (item) => item.productSlug === slug && (kind === 'all' || !isReviewItem(item)),
+    );
     return c.json(items);
   } catch (err) {
     console.error(`[products] Failed to load items for ${slug}:`, err);

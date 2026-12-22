@@ -67,7 +67,8 @@ export type NormalizedEvent =
       timestamp: string;
     }
   /**
-   * A pull request head became available or changed (actions: opened/reopened/synchronize).
+   * A pull request head became available or changed (actions: opened/reopened/synchronize),
+   * or its base changed on a non-`helm/` branch (action: edited, #174).
    * headRef is the PR source branch (e.g. `helm/impl/LEA-192`).
    */
   | {
@@ -88,7 +89,8 @@ export type NormalizedEvent =
       timestamp: string;
     }
   | {
-      type: 'pull_request_labeled';
+      /** A label was added to or removed from a pull request. */
+      type: 'pull_request_labeled' | 'pull_request_unlabeled';
       owner: string;
       repo: string;
       prNumber: number;
@@ -98,6 +100,15 @@ export type NormalizedEvent =
       headSha?: string;
       label: string;
       senderLogin: string | null;
+      timestamp: string;
+    }
+  /** A pull request was closed without merging (#174). */
+  | {
+      type: 'pull_request_closed';
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headRef: string;
       timestamp: string;
     }
   | {

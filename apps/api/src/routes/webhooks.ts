@@ -11,11 +11,12 @@ import {
   isAcceptableSeverity,
   parseAcceptFindingComment,
   parseHumanProductDecisionComment,
+  type NormalizedProductDecision,
   type ParsedAcceptedFinding,
 } from '@helm/orchestrator';
 import { WORKFLOW_STAGES, WorkflowTransitionError, type WorkflowStage } from '@helm/workflow';
 import { parseArtifactBranch } from '@helm/shared';
-import { EXTERNAL_ID_REGEX } from '../services/types.js';
+import { EXTERNAL_ID_REGEX, isReviewItem } from '../services/types.js';
 import {
   getGitHubAdapter,
   getIssueTrackerAdapter,
@@ -37,12 +38,18 @@ import {
   DRAFT_REVIEWER_NO_LONGER_APPLICABLE,
 } from '../services/dispatch-scheduler.js';
 import { READY_LABEL } from '../services/github-review.js';
+import {
+  getReviewItemService,
+  REVIEW_LABEL,
+  type ReviewTrigger,
+} from '../services/review-items.js';
 import { getReviewApprovalService, type SynchronizeOutcome } from '../services/review-approval.js';
 import { normalizePrKey } from '../services/review-approval-store.js';
 import { ItemAlreadyExistsError, ItemNotFoundError } from '../services/errors.js';
 import {
   authorHasWriteAccess,
   getPrimaryCodeRepo,
+  isWritePermission,
   listPrIssueComments,
   parseGitHubRepoUrl,
   resolveOpenPrMetadata,
@@ -310,12 +317,17 @@ webhooksRouter.post('/webhooks/github', async (c) => {
     const decision = parseHumanProductDecisionComment(event.body);
     const acceptedFinding = decision ? null : parseAcceptFindingComment(event.body);
     if (acceptedFinding) {
-      return handleAcceptFindingComment(c, event, acceptedFinding, request);
+      return handleAcceptFindingComment(c, event, acceptedFinding, request, deliveryId);
     }
     if (!decision) {
       console.info('[webhooks/github] PR comment ignored — no structured Helm decision');
     } else {
       try {
+        const onReviewItem = await recordOnReviewItem(event, { decision }, deliveryId);
+        if (onReviewItem === 'handled') return c.json({ processed: true });
+        if (onReviewItem === 'retry') {
+          return c.json({ error: 'Temporary failure processing PR decision' }, 503);
+        }
         const config = await getProductConfig();
         const itemStore = await getItemStore(config.product.slug);
         const repo = getPrimaryCodeRepo(config);
@@ -450,15 +462,44 @@ webhooksRouter.post('/webhooks/github', async (c) => {
   } else if (event.type === 'pull_request_labeled') {
     try {
       await handleReadyLabel(event);
+      if (
+        event.label.toLowerCase() === REVIEW_LABEL &&
+        !(await reconcileReviewItem(event, {
+          kind: 'label',
+          senderLogin: event.senderLogin,
+          deliveryId,
+        }))
+      ) {
+        return c.json({ error: 'Temporary failure processing the review request' }, 503);
+      }
     } catch (err) {
       console.error(
-        '[webhooks/github] Failed to process a ready label:',
+        '[webhooks/github] Failed to process a label:',
         err instanceof Error ? err.message : String(err),
       );
       return c.json({ error: 'Temporary failure processing label' }, 503);
     }
+  } else if (event.type === 'pull_request_unlabeled' || event.type === 'pull_request_closed') {
+    if (event.type === 'pull_request_unlabeled' && event.label.toLowerCase() !== REVIEW_LABEL) {
+      return c.json({ processed: true });
+    }
+    const kind = event.type === 'pull_request_unlabeled' ? 'unlabeled' : 'closed';
+    if (!(await tryReconcileReviewItem(event, { kind, deliveryId }))) {
+      return c.json({ error: 'Temporary failure updating the review item' }, 503);
+    }
   } else if (event.type === 'pull_request_synchronized') {
     const parsed = parseArtifactBranch(event.headRef);
+    if (!event.headRef.startsWith('helm/')) {
+      const trigger = {
+        kind: 'push',
+        before: event.before,
+        after: event.before ? event.headSha : undefined,
+        deliveryId,
+      } as const;
+      if (!(await tryReconcileReviewItem(event, trigger))) {
+        return c.json({ error: 'Temporary failure updating the review item' }, 503);
+      }
+    }
     // The approval record is invalidated before anything is scheduled (#175).
     let lifecycle: SynchronizeOutcome | undefined;
     try {
@@ -889,6 +930,12 @@ webhooksRouter.post('/webhooks/github', async (c) => {
       );
       return c.json({ error: 'Internal server error' }, 500);
     }
+    if (
+      !parseArtifactBranch(event.headRef) &&
+      !(await tryReconcileReviewItem(event, { kind: 'closed', deliveryId }))
+    ) {
+      return c.json({ error: 'Temporary failure updating the review item' }, 503);
+    }
   } else if (event.type === 'release_published') {
     // ADR-032: a published GitHub release ships the instance product. Bulk-
     // promote every item currently in `merged` to `released`. Single-product
@@ -910,7 +957,9 @@ webhooksRouter.post('/webhooks/github', async (c) => {
         return c.json({ processed: true });
       }
 
-      const merged = (await itemStore.list()).filter((item) => item.currentStage === 'merged');
+      const merged = (await itemStore.list()).filter(
+        (item) => item.currentStage === 'merged' && !isReviewItem(item),
+      );
       let promoted = 0;
       for (const item of merged) {
         try {
@@ -1014,6 +1063,8 @@ async function applySynchronizeToApproval(
   const handled = await approvalPullRequest(event);
   if (!handled) return undefined;
   const { productSlug, externalId, artifact } = handled.identity;
+  // Review items track their own head: `reconcileReviewItem` already ran (#174).
+  if (artifact === 'review') return undefined;
   return handled.approvals.onSynchronize(handled.key, {
     productSlug,
     externalId,
@@ -1044,9 +1095,99 @@ async function queueUnreviewedHead(
   }
 }
 
+/** Reconciles the PR's review item (#174). `false` asks GitHub for a redelivery. */
+async function reconcileReviewItem(
+  event: { owner: string | null; repo: string | null; prNumber?: number | null },
+  trigger: ReviewTrigger,
+): Promise<boolean> {
+  const reviews = getReviewItemService();
+  const { owner, repo, prNumber } = event;
+  if (!reviews || !owner || !repo || typeof prNumber !== 'number') return true;
+  const result = await reviews.handle({ owner, repo, prNumber }, trigger);
+  if (result.status === 'refused') {
+    console.info(`[webhooks/github] review request not accepted — ${result.reason}`);
+  }
+  return result.status !== 'unavailable';
+}
+
+async function tryReconcileReviewItem(
+  ...args: Parameters<typeof reconcileReviewItem>
+): Promise<boolean> {
+  try {
+    return await reconcileReviewItem(...args);
+  } catch (err) {
+    console.error(
+      '[webhooks/github] Failed to reconcile a review item:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return false;
+  }
+}
+
+/**
+ * ADR-048's scoped authority: on an open PR with an active review item, a writer
+ * of the PR's own repo may answer a product decision or accept a finding. For any
+ * other PR this returns `not-a-review-item` and the `helm/impl/*` rule applies.
+ */
+async function recordOnReviewItem(
+  event: Extract<NormalizedEvent, { type: 'pull_request_comment_created' }>,
+  input: { decision: NormalizedProductDecision } | { accepted: ParsedAcceptedFinding },
+  deliveryId: string | undefined,
+): Promise<'not-a-review-item' | 'handled' | 'retry'> {
+  const reviews = getReviewItemService();
+  const { owner, repo, prNumber, authorLogin } = event;
+  const active = await reviews?.findActive({ owner, repo, prNumber });
+  if (!reviews || !active) return 'not-a-review-item';
+  const { target, item } = active;
+  const { externalId } = item;
+  const ignored = (reason: string) => {
+    console.info(`[webhooks/github] review item comment ignored — ${reason}`);
+    return 'handled' as const;
+  };
+  const { github } = reviews;
+  if (!authorLogin) return ignored('missing author login');
+  if (!isWritePermission(await github.getPermission(owner, repo, authorLogin))) {
+    return ignored(`unauthorized author '${authorLogin}'`);
+  }
+  if (!(await github.getPullRequestState(owner, repo, prNumber)).open) {
+    return ignored('pull request is not open');
+  }
+
+  const itemStore = await getItemStore(target.product.product.slug);
+  const source = { provider: 'github' as const, owner, repo, prNumber, authorLogin };
+  let trigger: { id: string; recordedAt: string };
+  if ('decision' in input) {
+    const { fingerprint, conflictKind, conflictTitle, scope, chosenOption } = input.decision;
+    const matches = decisionMatchesLatestAdjudication({
+      decision: input.decision,
+      externalId,
+      adjudicationBodies: await github.listIssueCommentBodies(owner, repo, prNumber),
+    });
+    if (!matches) return ignored('no matching adjudication record');
+    const { state } = await itemStore.upsertResolvedProductDecision({
+      externalId,
+      decision: { fingerprint, conflictKind, conflictTitle, scope, chosenOption, source },
+      triggeredBy: 'webhook:pr-decision-comment',
+    });
+    const stored = state.resolvedProductDecisions?.find((d) => d.fingerprint === fingerprint);
+    trigger = { id: `product:${fingerprint}`, recordedAt: stored!.recordedAt };
+  } else {
+    const { fingerprint, findingTitle, severity, rationale } = input.accepted;
+    const { state } = await itemStore.upsertAcceptedFinding({
+      externalId,
+      finding: { fingerprint, findingTitle, severity: severity!.toUpperCase(), rationale, source },
+      triggeredBy: 'webhook:pr-accept-finding-comment',
+    });
+    const stored = state.acceptedFindings?.find((f) => f.fingerprint === fingerprint);
+    trigger = { id: `accept:${fingerprint}`, recordedAt: stored!.recordedAt };
+  }
+  const result = await reviews.reconcile(target, { kind: 'decision', ...trigger, deliveryId });
+  return result.status === 'unavailable' ? 'retry' : 'handled';
+}
+
 /** Only Helm applies `ready-for-human-review` (#175, D2). */
 async function handleReadyLabel(
-  event: Extract<NormalizedEvent, { type: 'pull_request_labeled' }>,
+  event: ArtifactPrEvent & { label: string; senderLogin: string | null },
 ): Promise<void> {
   if (event.label !== READY_LABEL) return;
   const handled = await approvalPullRequest(event);
@@ -1070,6 +1211,7 @@ async function handleAcceptFindingComment(
   event: Extract<NormalizedEvent, { type: 'pull_request_comment_created' }>,
   acceptedFinding: ParsedAcceptedFinding,
   request: { requestId?: string },
+  deliveryId: string | undefined,
 ) {
   const severity = acceptedFinding.severity;
   if (!isAcceptableSeverity(severity)) {
@@ -1082,6 +1224,11 @@ async function handleAcceptFindingComment(
   }
 
   try {
+    const onReviewItem = await recordOnReviewItem(event, { accepted: acceptedFinding }, deliveryId);
+    if (onReviewItem === 'handled') return c.json({ processed: true });
+    if (onReviewItem === 'retry') {
+      return c.json({ error: 'Temporary failure processing accept-finding' }, 503);
+    }
     const config = await getProductConfig();
     const itemStore = await getItemStore(config.product.slug);
     const repo = getPrimaryCodeRepo(config);

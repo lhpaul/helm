@@ -3,7 +3,12 @@ import { z } from 'zod';
 import { mapErrorToResponse, validateExternalId } from '../lib/http-errors.js';
 import { getItemStore, getProductConfig } from '../services/index.js';
 import { transitionItem } from '../services/item-service.js';
-import { ItemNotFoundError, StageMismatchError } from '../services/errors.js';
+import {
+  ItemNotFoundError,
+  ReviewItemNotAllowedError,
+  StageMismatchError,
+} from '../services/errors.js';
+import { isReviewItem } from '../services/types.js';
 
 // NOTE: No authentication in v0. This server is self-hosted single-user.
 // Authentication and authorization enter in v1+ with multi-tenant support.
@@ -27,7 +32,8 @@ const ReleaseBodySchema = z
 //                            'merged' (StageMismatchError — mirrors the rollback
 //                            endpoint's handling of an unexpected current stage)
 // 404 Not Found:             item does not exist (ItemNotFoundError)
-// 409 Conflict:              product has final_stage=merged (no released stage);
+// 409 Conflict:              the item is a review item (ADR-048), or the
+//                            product has final_stage=merged (no released stage);
 //                            a product-config conflict, distinct from a bad request
 // 500 Internal Server Error: product/item store unavailable, unexpected errors
 
@@ -84,6 +90,7 @@ releaseRouter.post('/items/:externalId/release', async (c) => {
     if (item === null) {
       throw new ItemNotFoundError(externalId);
     }
+    if (isReviewItem(item)) throw new ReviewItemNotAllowedError(externalId);
     if (item.currentStage !== 'merged') {
       throw new StageMismatchError(externalId, 'merged', item.currentStage);
     }

@@ -1,5 +1,5 @@
-import { render, screen, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReviewSummary } from '../lib/api.js';
 import { Reviews } from './Reviews.js';
@@ -151,5 +151,26 @@ describe('Reviews', () => {
 
     await vi.waitFor(() => expect(screen.getByText(/Product not found: p/)).toBeInTheDocument());
     expect(screen.queryByText(/No reviews yet/)).not.toBeInTheDocument();
+  });
+
+  it('drops the previous data and loads at once when the route changes', async () => {
+    mockListReviews.mockResolvedValue(ok([REVIEW]));
+    render(
+      <MemoryRouter initialEntries={['/products/p/reviews']}>
+        <Link to="/products/q/reviews">next</Link>
+        <Routes>
+          <Route path="/products/:slug/reviews" element={<Reviews />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() =>
+      expect(screen.getByRole('link', { name: 'acme/app#7' })).toBeInTheDocument(),
+    );
+
+    mockListReviews.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(screen.getByRole('link', { name: 'next' }));
+
+    expect(screen.queryByRole('link', { name: 'acme/app#7' })).not.toBeInTheDocument();
+    expect(mockListReviews).toHaveBeenLastCalledWith('q');
   });
 });

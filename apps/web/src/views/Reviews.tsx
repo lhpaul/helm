@@ -90,6 +90,11 @@ const COLUMNS = ['Pull request', 'Status', 'Last outcome', 'Last reviewed', 'Usa
 /** Reviews of PRs made outside the Helm workflow (#174, ADR-048). */
 export function Reviews() {
   const { slug = '' } = useParams<{ slug: string }>();
+  // The key drops the previous product's data when only the route params change.
+  return <ReviewsContent key={slug} slug={slug} />;
+}
+
+function ReviewsContent({ slug }: { slug: string }) {
   const fetchReviews = useCallback(() => api.listReviewsForProduct(slug), [slug]);
   const { data: reviews, error, loading } = usePolling(fetchReviews, 5_000);
 

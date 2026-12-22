@@ -66,6 +66,11 @@ function PassesTable({ jobs, review }: { jobs: ItemJob[]; review: ReviewItemData
 /** One review item (#174): its PR, its approval and its passes. */
 export function ReviewDetail() {
   const { slug = '', externalId = '' } = useParams<{ slug: string; externalId: string }>();
+  // The key drops the previous review's data when only the route params change.
+  return <ReviewDetailContent key={`${slug}/${externalId}`} slug={slug} externalId={externalId} />;
+}
+
+function ReviewDetailContent({ slug, externalId }: { slug: string; externalId: string }) {
   const fetchItem = useCallback(() => api.getItemForProduct(slug, externalId), [slug, externalId]);
   const fetchJobs = useCallback(() => api.listJobsForItem(slug, externalId), [slug, externalId]);
   const { data: item, error, loading } = usePolling(fetchItem, 5_000);

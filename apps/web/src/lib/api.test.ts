@@ -147,3 +147,15 @@ describe('api.listItemsForProduct', () => {
     if (result.ok) expect(result.data).toHaveLength(0);
   });
 });
+
+describe('review endpoints', () => {
+  it('calls the product reviews and the item jobs routes with URL-encoded ids', async () => {
+    mockFetch.mockResolvedValue(mockOk([]));
+    await api.listReviewsForProduct('a b');
+    await api.listJobsForItem('a b', 'pr.x.y/7');
+    expect(mockFetch.mock.calls.map(([url]) => url as string)).toEqual([
+      '/api/products/a%20b/reviews',
+      '/api/products/a%20b/items/pr.x.y%2F7/jobs',
+    ]);
+  });
+});

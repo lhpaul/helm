@@ -130,4 +130,24 @@ describe('Kanban', () => {
       expect(screen.getAllByText('—').length).toBeGreaterThan(0);
     });
   });
+
+  it('leaves review items out and links to the Reviews view', async () => {
+    mockGetProductBySlug.mockResolvedValue(ok(PRODUCT));
+    mockListItemsForProduct.mockResolvedValue(
+      ok([
+        ...ITEMS,
+        { ...ITEMS[0], externalId: 'pr.acme.app.7', kind: 'review' },
+        { ...ITEMS[0], externalId: 'issue_2', kind: 'tracked' },
+      ]),
+    );
+    renderKanban();
+
+    await vi.waitFor(() => expect(screen.getByText('issue_1')).toBeInTheDocument());
+    expect(screen.getByText('issue_2')).toBeInTheDocument();
+    expect(screen.queryByText('pr.acme.app.7')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Reviews' })).toHaveAttribute(
+      'href',
+      '/products/helm-playground/reviews',
+    );
+  });
 });

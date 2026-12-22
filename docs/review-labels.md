@@ -16,9 +16,10 @@ the label and never set the status. Read the record with
 dashboard. A PR is approved only when `state` is `success` and `reviewedSha` is
 the PR's current head. A PR without a record is not approved.
 
-The rules apply to the PRs Helm's review loop handles: implementation PRs, and
-spec and plan PRs when `review.early_loop` is enabled. Other PRs get no record,
-status or label from Helm.
+The rules apply to the PRs Helm reviews: implementation PRs, spec and plan PRs
+when `review.early_loop` is enabled, and PRs reviewed on request with
+[`helm:review`](#label-helmreview). Other PRs get no record, status or label from
+Helm.
 
 ## Status `helm/review`
 
@@ -47,6 +48,38 @@ status or label from Helm.
   like Helm's own. Helm still removes it unless the record is `success`, but
   without a comment. It never creates an approval.
 
+## Label `helm:review`
+
+Asks Helm to review a PR made outside its workflow, for example from a `feature/*`
+or `fix/*` branch (#174). Unlike `ready-for-human-review`, people and agents apply
+this one; it requests a review and never approves anything.
+
+**Who may apply it:** an account with write, maintain or admin permission on the
+repository. GitHub also lets the triage role add labels, so Helm checks the
+permission of whoever added it, and checks again before each pass. Without it, or
+if the check fails, Helm removes the label, comments once and runs nothing.
+
+**Which PRs:** open PRs in a `code_repos` repository of a registered product. PRs
+from forks and from `helm/*` or `release/*` branches are refused with a comment.
+
+**What Helm does:**
+
+- Runs one pass at the PR's current head, then one for each new head, base change
+  or recorded human decision while the label stays on.
+- Posts the findings and the reviewed SHA in a summary comment. It never pushes to
+  the PR, never fixes findings and never merges.
+- Records the result as the approval of that head, with the status and label rules
+  above.
+
+**To ask again at the same head,** remove the label and add it back. **To stop,**
+remove it: Helm drops queued work and withdraws the approval. A pass that is
+already running still posts its result, but does not approve. The review ends when
+the PR is closed or merged; reopening the PR does not restart it.
+
+Helm needs the "Pull requests" events of the repository webhook. The operator can
+also request a review through the API: see
+[local-dev.md](local-dev.md#reviews-on-request).
+
 `review-loop` and `adr-036` are organizational labels with no effect here.
 
 ## Making `helm/review` a required check
@@ -71,12 +104,12 @@ approval record:
 
 Before you require it:
 
-- PRs that Helm's review loop does not handle never get the status, so the
-  required check blocks them.
+- PRs that Helm does not review never get the status, so the required check blocks
+  them. For a PR made outside the workflow, request a review with `helm:review`.
 - If you stop using Helm on the repository, or roll back this feature, remove the
   required check first.
 
-## Ensuring the label exists
+## Ensuring the labels exist
 
 ```bash
 ./scripts/ensure-review-labels.sh [--repo owner/name] [--dry-run]
@@ -84,7 +117,7 @@ Before you require it:
 
 - Run it once for every repository whose PRs Helm reviews, including the
   knowledge repository when `review.early_loop` is enabled.
-- Creates any missing required label; reports `ok:` for those already present.
+- Creates `ready-for-human-review` and `helm:review` when missing; reports `ok:` for those already present.
 - Idempotent. Never edits, renames, recolors or deletes existing labels, and
   never touches branch protection or other repository settings.
 - Needs `gh` auth with label write on the repository. The label set is defined in

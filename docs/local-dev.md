@@ -256,6 +256,71 @@ knowledge repository:
 Commit statuses are new with #175. Without that permission Helm cannot write
 `pending`, so review passes are held and do not start.
 
+## Reviews on request
+
+Helm reviews a PR made outside its workflow when someone adds the `helm:review`
+label (see [review-labels.md](review-labels.md#label-helmreview)). The operator can
+request the same review through the API (#174). Both routes need the operator token.
+
+```bash
+curl -X POST http://127.0.0.1:3001/api/reviews \
+  -H "Authorization: Bearer $HELM_API_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"prUrl":"https://github.com/<owner>/<repo>/pull/<number>"}'
+```
+
+Helm adds `helm:review` if the PR does not have it and queues one pass at the
+current head, unless one is already queued or running for that head. It answers
+`202` with the review `item` and `queuedHead`, the head of the pass now queued or
+running. Errors carry a message in `error`, and usually a code in `reason`:
+
+| Status | Meaning                                                                                                                     |
+| ------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | The body or `prUrl` is not valid. The URL takes no query, fragment or extra path.                                           |
+| `401`  | Missing or wrong operator token.                                                                                            |
+| `404`  | The PR does not exist, or Helm's token cannot see it.                                                                       |
+| `409`  | The PR is closed, its review already ended, the label changed during the request, or several products share the repository. |
+| `422`  | The repository is not registered, or the PR comes from a fork or a `helm/*` or `release/*` branch.                          |
+| `502`  | GitHub could not be read or updated; nothing was queued.                                                                    |
+| `503`  | Reviews are not available on this server.                                                                                   |
+
+List a product's reviews, most recently updated first:
+
+```bash
+curl -H "Authorization: Bearer $HELM_API_TOKEN" \
+  http://127.0.0.1:3001/api/products/<slug>/reviews
+```
+
+```json
+[
+  {
+    "externalId": "pr.<owner>.<repo>.<number>",
+    "owner": "<owner>",
+    "repo": "<repo>",
+    "prNumber": 12,
+    "prUrl": "https://github.com/<owner>/<repo>/pull/12",
+    "status": "active",
+    "lastReviewedSha": "<full SHA>",
+    "outcome": "clean",
+    "queuedHead": null,
+    "runningHead": null,
+    "usage": {},
+    "createdAt": "2026-12-22T12:00:00.000Z",
+    "updatedAt": "2026-12-22T12:30:00.000Z"
+  }
+]
+```
+
+- `status` is `active`, or `ended` once the PR is closed or merged.
+- `outcome` is the result of the last pass: `clean`, `needs_fixes`, `unavailable`,
+  `superseded` (the PR changed during the pass), or `null` before the first one. It
+  is not the approval: read the [approval record](#review-approval-record).
+- `usage` is the item's usage report (see
+  [Cost per item](#cost-per-item-usage-records)); it is shortened here.
+
+The dashboard shows them in the "Reviews" tab of each product. They are left out of
+the board and of `GET /api/products/<slug>/items`, unless you add `?kind=all`.
+
 ## Recover A Missed Artifact PR Merge
 
 Helm normally advances an item when GitHub delivers a merged pull request webhook

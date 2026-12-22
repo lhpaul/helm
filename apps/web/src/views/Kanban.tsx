@@ -3,23 +3,10 @@ import { Link, useParams } from 'react-router-dom';
 import { api } from '../lib/api.js';
 import type { ItemState } from '../lib/api.js';
 import type { WorkflowStage } from '@helm/workflow';
+import { relativeTime } from '../lib/format.js';
 import { usePolling } from '../hooks/usePolling.js';
+import { ProductSections } from '../components/ProductSections.js';
 import { ProductTabs } from '../components/ProductTabs.js';
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function relativeTime(iso: string): string {
-  const date = new Date(iso);
-  if (isNaN(date.getTime())) return 'unknown';
-  const diff = Date.now() - date.getTime();
-  const mins = Math.floor(diff / 60_000);
-  if (mins < 1) return 'just now';
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
-}
 
 // ── Sub-components ────────────────────────────────────────────────────────────
 
@@ -95,6 +82,8 @@ export function Kanban() {
   const itemsByStage = useMemo(() => {
     const grouped = new Map<string, ItemState[]>();
     for (const item of allItems) {
+      // Reviews of PRs made outside the workflow have their own view (#174).
+      if (item.kind === 'review') continue;
       const list = grouped.get(item.currentStage) ?? [];
       list.push(item);
       grouped.set(item.currentStage, list);
@@ -148,6 +137,7 @@ export function Kanban() {
 
       {/* Product tabs */}
       <ProductTabs />
+      <ProductSections slug={slug ?? ''} active="board" />
 
       {/* Board */}
       <main className="flex flex-1 gap-4 overflow-x-auto p-6">
